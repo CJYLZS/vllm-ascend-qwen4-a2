@@ -1,0 +1,113 @@
+diff --git a/vllm_ascend/models/qwen4_exp/mtp.py b/vllm_ascend/models/qwen4_exp/mtp.py
+index f210e0979..feecea469 100644
+--- a/vllm_ascend/models/qwen4_exp/mtp.py
++++ b/vllm_ascend/models/qwen4_exp/mtp.py
+@@ -14,6 +14,7 @@
+ 
+ """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
+ 
++import os
+ from collections.abc import Iterable
+ from copy import copy
+ from typing import Any
+@@ -21,6 +22,8 @@ from typing import Any
+ import regex as re
+ import torch
+ from vllm.config import VllmConfig
++from vllm.logger import init_logger
++from vllm.model_executor.models.interfaces import LocalArgmaxMixin
+ from vllm.distributed import get_pp_group
+ from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
+ from vllm.sequence import IntermediateTensors
+@@ -33,6 +36,8 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
+ from .model import filter_skipped_qsa_scales
+ from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
+ 
++logger = init_logger(__name__)
++
+ _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
+ 
+ 
+@@ -245,7 +250,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
+ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
+ 
+ 
+-class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
++class AscendQwen4ExpMTP(LocalArgmaxMixin, upstream_mtp.Qwen4ExpMTP):
+     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -268,6 +273,65 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
+                 )
+         return super().load_weights(weights)
+ 
++    def get_top_tokens(
++        self,
++        hidden_states: torch.Tensor,
++        spec_step_idx: int = 0,
++    ) -> torch.Tensor:
++        del spec_step_idx
++        if getattr(self, "_draft_lm_ready", False):
++            import torch_npu
++
++            hs = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
++            xq, xs = torch_npu.npu_dynamic_quant(hs, dst_type=torch.int8)
++            logits = torch_npu.npu_quant_matmul(
++                xq,
++                self._draft_lm_w8,
++                self._draft_lm_scale,
++                pertoken_scale=xs,
++                bias=None,
++                output_dtype=hs.dtype,
++            )
++            org_vocab = self.config.vocab_size
++            if logits.shape[-1] > org_vocab:
++                logits[..., org_vocab:] = float("-inf")
++            return logits.argmax(dim=-1)
++        return super().get_top_tokens(hidden_states)
++
++    def _prepare_draft_lm_head_w8a8(self) -> None:
++        if getattr(self, "_draft_lm_ready", False):
++            return
++        if os.environ.get("VLLM_ASCEND_DRAFT_LM_W8A8", "1") == "0":
++            return
++        try:
++            import torch_npu
++            from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
++
++            cfg = getattr(torch.npu, "config", None)
++            if cfg is not None and hasattr(cfg, "allow_internal_format"):
++                cfg.allow_internal_format = True
++            w = self.lm_head.weight.detach()
++            if w.ndim != 2 or w.dtype != torch.bfloat16:
++                raise ValueError(f"unexpected lm_head weight {tuple(w.shape)} {w.dtype}")
++            scale = w.abs().amax(dim=1, keepdim=True).float().clamp_min(1e-8) / 127.0
++            wq = torch.round(w.float() / scale).clamp(-127, 127).to(torch.int8)
++            wq_t = wq.t().contiguous()
++            wq_nz = torch_npu.npu_format_cast(wq_t, ACL_FORMAT_FRACTAL_NZ)
++            if torch_npu.get_npu_format(wq_nz) != ACL_FORMAT_FRACTAL_NZ:
++                raise RuntimeError("draft lm_head weight format cast did not produce FRACTAL_NZ")
++            self._draft_lm_w8 = wq_nz
++            self._draft_lm_scale = scale.flatten().to(torch.bfloat16).contiguous()
++            self._draft_lm_ready = True
++            logger.info(
++                "Draft LM head W8A8 ready: weight=%s scale=%s format=%s",
++                tuple(wq_nz.shape),
++                tuple(self._draft_lm_scale.shape),
++                torch_npu.get_npu_format(wq_nz),
++            )
++        except Exception as exc:
++            self._draft_lm_ready = False
++            logger.warning("Draft LM head W8A8 preparation failed; retaining bf16 path: %s", exc)
++
+     def process_weights_after_loading(self) -> None:
+         from .hc_fused import prepare_model_textgr_weights
+ 
+@@ -275,6 +339,7 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
+         if parent_hook is not None:
+             parent_hook()
+         prepare_model_textgr_weights(self)
++        self._prepare_draft_lm_head_w8a8()
+ 
+     def embed_input_ids(
+         self,

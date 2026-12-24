@@ -1,0 +1,1307 @@
+diff --git a/vllm_ascend/device/hardware_profile.py b/vllm_ascend/device/hardware_profile.py
+index b09e12fa0237..e08456e63ce2 100644
+--- a/vllm_ascend/device/hardware_profile.py
++++ b/vllm_ascend/device/hardware_profile.py
+@@ -201,6 +201,8 @@ class HardwareCapability(Enum):
+     # A2, A3, and A5 validated parity and a performance benefit at the
+     # family-specific dispatch threshold; other profiles retain one-row dispatch.
+     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
++    # Persistent 2D-tiled Triton kernels for Qwen4Exp QSA/GBSA/HC paths.
++    QWEN4EXP_PERSISTENT_TRITON = auto()
+     # Inspect PCIe topology to distinguish 310P Root-Complex and endpoint deployments.
+     RC_DEVICE_DISCOVERY = auto()
+     # Fused RMSNorm+cast is available for the A2/A3 (CANN 9.1) path.
+@@ -443,6 +445,7 @@ def supports_weight_format(self, weight_format: WeightFormat) -> bool:
+     HardwareCapability.MC2_FULLMESH_V2_COMM,
+     HardwareCapability.MM_REDUCE_SCATTER_BF16,
+     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
++    HardwareCapability.QWEN4EXP_PERSISTENT_TRITON,
+     HardwareCapability.RMS_NORM_CAST,
+ }
+ _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
+@@ -467,6 +470,7 @@ def supports_weight_format(self, weight_format: WeightFormat) -> bool:
+                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
+                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
+                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
++                HardwareCapability.QWEN4EXP_PERSISTENT_TRITON,
+                 HardwareCapability.RMS_NORM_CAST,
+                 HardwareCapability.NPU_TOP_K_TOP_P,
+                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+diff --git a/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py b/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py
+index 234782433c8a..641b6e296658 100644
+--- a/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py
++++ b/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py
+@@ -169,6 +169,20 @@ def split_qkv_rmsnorm_mrope_kernel(
+         q_bias = tl.load(q_bias_ptr + tl.arange(0, HEAD_SIZE))
+         k_bias = tl.load(k_bias_ptr + tl.arange(0, HEAD_SIZE))
+ 
++    # Hoist constant MRoPE section masks outside the per-token loop.
++    cos_offsets = tl.arange(0, HALF_ROPE_DIM)
++    if IS_INTERLEAVED:
++        h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
++        w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
++        t_mask = ~(h_mask | w_mask)
++    else:
++        t_mask = cos_offsets < mrope_section_t
++        h_mask = (mrope_section_t - 1 < cos_offsets) & (cos_offsets < mrope_section_t + mrope_section_h)
++        w_mask = (mrope_section_t + mrope_section_h - 1 < cos_offsets) & (
++            cos_offsets < mrope_section_t + mrope_section_h + mrope_section_w
++        )
++        mrope_valid_mask = t_mask | h_mask | w_mask
++
+     for index in range(loop_num):
+         # int64 so that token_id * stride does not overflow int32 for large batches.
+         token_id = (block_offset + index).to(tl.int64)
+@@ -217,46 +231,54 @@ def split_qkv_rmsnorm_mrope_kernel(
+             index_k_tensor = tl.load(index_k_offset + tl.arange(0, INDEX_K_SIZE))
+ 
+         # cos, sin
+-        cos_offsets = tl.arange(0, HALF_ROPE_DIM)
+-        if IS_INTERLEAVED:
+-            h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
+-            w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
+-            t_mask = ~(h_mask | w_mask)
+-        else:
+-            t_mask = cos_offsets < mrope_section_t
+-            h_mask = (mrope_section_t - 1 < cos_offsets) & (cos_offsets < mrope_section_t + mrope_section_h)
+-            w_mask = (mrope_section_t + mrope_section_h - 1 < cos_offsets) & (
+-                cos_offsets < mrope_section_t + mrope_section_h + mrope_section_w
+-            )
+-
+         if GATHER_CACHE:
+             position_row = positions_ptr + token_id * position_stride_token
+-            t_pos = tl.minimum(tl.maximum(tl.load(position_row), 0), cache_rows - 1)
+-            h_pos = tl.minimum(tl.maximum(tl.load(position_row + position_stride_axis), 0), cache_rows - 1)
+-            w_pos = tl.minimum(tl.maximum(tl.load(position_row + 2 * position_stride_axis), 0), cache_rows - 1)
++            t_pos_raw = tl.load(position_row)
++            h_pos_raw = tl.load(position_row + position_stride_axis)
++            w_pos_raw = tl.load(position_row + 2 * position_stride_axis)
++            t_pos = tl.minimum(tl.maximum(t_pos_raw, 0), cache_rows - 1)
+             t_cos_offset = cos_sin_ptr + t_pos.to(tl.int64) * cache_stride
+-            h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * cache_stride
+-            w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * cache_stride
++            t_sin_offset = t_cos_offset + HALF_ROPE_DIM
++            if (t_pos_raw == h_pos_raw) & (t_pos_raw == w_pos_raw):
++                if IS_INTERLEAVED:
++                    cos_1d = tl.load(t_cos_offset + cos_offsets).to(tl.float32)
++                    sin_1d = tl.load(t_sin_offset + cos_offsets).to(tl.float32)
++                else:
++                    cos_1d = tl.load(t_cos_offset + cos_offsets, mask=mrope_valid_mask, other=0).to(tl.float32)
++                    sin_1d = tl.load(t_sin_offset + cos_offsets, mask=mrope_valid_mask, other=0).to(tl.float32)
++            else:
++                h_pos = tl.minimum(tl.maximum(h_pos_raw, 0), cache_rows - 1)
++                w_pos = tl.minimum(tl.maximum(w_pos_raw, 0), cache_rows - 1)
++                h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * cache_stride
++                w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * cache_stride
++                h_sin_offset = h_cos_offset + HALF_ROPE_DIM
++                w_sin_offset = w_cos_offset + HALF_ROPE_DIM
++                t_cos_tensor = tl.load(t_cos_offset + cos_offsets, mask=t_mask, other=0)
++                h_cos_tensor = tl.load(h_cos_offset + cos_offsets, mask=h_mask, other=0)
++                w_cos_tensor = tl.load(w_cos_offset + cos_offsets, mask=w_mask, other=0)
++                t_sin_tensor = tl.load(t_sin_offset + cos_offsets, mask=t_mask, other=0)
++                h_sin_tensor = tl.load(h_sin_offset + cos_offsets, mask=h_mask, other=0)
++                w_sin_tensor = tl.load(w_sin_offset + cos_offsets, mask=w_mask, other=0)
++                cos_1d = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32)
++                sin_1d = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32)
+         else:
+             t_cos_offset = cos_sin_ptr + token_id * ROPE_DIM
+             h_cos_offset = t_cos_offset + num_tokens * ROPE_DIM
+             w_cos_offset = h_cos_offset + num_tokens * ROPE_DIM
+-        t_sin_offset = t_cos_offset + HALF_ROPE_DIM
+-        h_sin_offset = h_cos_offset + HALF_ROPE_DIM
+-        w_sin_offset = w_cos_offset + HALF_ROPE_DIM
+-
+-        t_cos_tensor = tl.load(t_cos_offset + cos_offsets, mask=t_mask, other=0)
+-        h_cos_tensor = tl.load(h_cos_offset + cos_offsets, mask=h_mask, other=0)
+-        w_cos_tensor = tl.load(w_cos_offset + cos_offsets, mask=w_mask, other=0)
+-        t_sin_tensor = tl.load(t_sin_offset + cos_offsets, mask=t_mask, other=0)
+-        h_sin_tensor = tl.load(h_sin_offset + cos_offsets, mask=h_mask, other=0)
+-        w_sin_tensor = tl.load(w_sin_offset + cos_offsets, mask=w_mask, other=0)
+-
+-        cos_tensor = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32).reshape(1, HALF_ROPE_DIM)
+-        cos_tensor = tl.broadcast_to(cos_tensor, (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
+-
+-        sin_tensor = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32).reshape(1, HALF_ROPE_DIM)
+-        sin_tensor = tl.broadcast_to(sin_tensor, (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
++            t_sin_offset = t_cos_offset + HALF_ROPE_DIM
++            h_sin_offset = h_cos_offset + HALF_ROPE_DIM
++            w_sin_offset = w_cos_offset + HALF_ROPE_DIM
++            t_cos_tensor = tl.load(t_cos_offset + cos_offsets, mask=t_mask, other=0)
++            h_cos_tensor = tl.load(h_cos_offset + cos_offsets, mask=h_mask, other=0)
++            w_cos_tensor = tl.load(w_cos_offset + cos_offsets, mask=w_mask, other=0)
++            t_sin_tensor = tl.load(t_sin_offset + cos_offsets, mask=t_mask, other=0)
++            h_sin_tensor = tl.load(h_sin_offset + cos_offsets, mask=h_mask, other=0)
++            w_sin_tensor = tl.load(w_sin_offset + cos_offsets, mask=w_mask, other=0)
++            cos_1d = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32)
++            sin_1d = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32)
++
++        cos_tensor = tl.broadcast_to(cos_1d.reshape(1, HALF_ROPE_DIM), (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
++        sin_tensor = tl.broadcast_to(sin_1d.reshape(1, HALF_ROPE_DIM), (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
+ 
+         ## compute ##
+         # q-rmsnorm
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py b/vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py
+index 65fc3cee0b97..b97cfe7c70ec 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py
+@@ -6,6 +6,116 @@
+ 
+ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
+ 
++_GBSA_PREP_2D_ROWS_PER_BLOCK = 8
++_GBSA_PREP_2D_MIN_ROWS = 32
++
++
++def _supports_persistent_triton() -> bool:
++    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++
++    return get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_PERSISTENT_TRITON)
++
++
++def _get_vectorcore_grid(num_tasks: int) -> int:
++    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
++
++    init_device_properties_triton()
++    return min(num_tasks, get_vectorcore_num())
++
++
++@triton.jit(do_not_specialize=("requests_count", "rows"))
++def _prepare_qsa_gbsa_rows_2d_kernel(
++    indices,
++    positions,
++    lengths,
++    requests,
++    packed_indices,
++    counts,
++    indices_row_stride,
++    indices_column_stride,
++    position_stride,
++    length_stride,
++    request_stride,
++    requests_count,
++    rows,
++    COMPRESS_RATIO: tl.constexpr,
++    GROUPS: tl.constexpr,
++    GROUP_BLOCK: tl.constexpr,
++    KV_HEADS: tl.constexpr,
++    ROWS_PER_BLOCK: tl.constexpr,
++    SORT_COMPLETE_GROUPS: tl.constexpr,
++):
++    """2D-tiled persistent GBSA input preparation for request-layout batches."""
++    pid = tl.program_id(0).to(tl.int64)
++    stride = tl.num_programs(0).to(tl.int64)
++    cols = tl.arange(0, GROUP_BLOCK)
++    col_mask = cols < GROUPS
++    RESIDUAL_TOKENS: tl.constexpr = COMPRESS_RATIO - 1
++    tail_offs = tl.arange(0, COMPRESS_RATIO)
++    tail_mask = tail_offs < RESIDUAL_TOKENS
++    num_blocks = tl.cdiv(rows, ROWS_PER_BLOCK)
++
++    rb = pid
++    while rb < num_blocks:
++        r_offs = rb * ROWS_PER_BLOCK + tl.arange(0, ROWS_PER_BLOCK)
++        r_mask = r_offs < rows
++        req = tl.load(requests + r_offs * request_stride, mask=r_mask, other=0).to(tl.int64)
++        req = tl.where(req < 0, req + requests_count, req)
++        pos = tl.load(positions + r_offs * position_stride, mask=r_mask, other=0).to(tl.int32)
++        length = tl.load(lengths + req * length_stride, mask=r_mask, other=0).to(tl.int32)
++        cur_vis = tl.minimum(tl.maximum(pos + 1, 0), length)
++        tail_toks = tl.load(
++            indices + r_offs[:, None] * indices_row_stride + (GROUPS + tail_offs[None, :]) * indices_column_stride,
++            mask=r_mask[:, None] & tail_mask[None, :],
++            other=-1,
++        ).to(tl.int32)
++        v_tail = tail_mask[None, :] & (tail_toks >= 0) & (tail_toks < length[:, None])
++        tail_end = tl.max(tl.where(v_tail, tail_toks + 1, 0), axis=1)
++        vis = tl.where(tl.sum(v_tail.to(tl.int32), axis=1) > 0, tail_end, cur_vis // COMPRESS_RATIO * COMPRESS_RATIO)
++
++        group = tl.load(
++            indices + r_offs[:, None] * indices_row_stride + cols[None, :] * indices_column_stride,
++            mask=r_mask[:, None] & col_mask[None, :],
++            other=-1,
++        ).to(tl.int32)
++        valid = col_mask[None, :] & (group >= 0) & (group < (vis // COMPRESS_RATIO)[:, None])
++        count = tl.sum(valid.to(tl.int32), axis=1)
++        if SORT_COMPLETE_GROUPS:
++            SORT_NORMAL_BIAS = 0x00800000
++            SORT_INVALID_BITS = 0x7F000000
++            key_bits = tl.where(valid, group + SORT_NORMAL_BIAS, SORT_INVALID_BITS)
++            keys = key_bits.to(tl.float32, bitcast=True)
++            ordered = tl.extra.cann.extension.sort(keys, dim=1, descending=False)
++            ordered = ordered.to(tl.int32, bitcast=True) - SORT_NORMAL_BIAS
++            packed = tl.where(cols[None, :] < count[:, None], ordered, -1)
++            for head in tl.static_range(KV_HEADS):
++                tl.store(
++                    packed_indices + (head * rows + r_offs[:, None]) * GROUPS + cols[None, :],
++                    packed,
++                    mask=r_mask[:, None] & col_mask[None, :],
++                )
++        else:
++            has_gap = tl.sum((r_mask[:, None] & (cols[None, :] < count[:, None]) & (~valid)).to(tl.int32))
++            if has_gap == 0:
++                for head in tl.static_range(KV_HEADS):
++                    tl.store(
++                        packed_indices + (head * rows + r_offs[:, None]) * GROUPS + cols[None, :],
++                        group,
++                        mask=r_mask[:, None] & col_mask[None, :],
++                    )
++            else:
++                prefix = tl.cumsum(valid.to(tl.int32), axis=1)
++                dest = tl.where(valid, prefix - 1, count[:, None] + cols[None, :] - prefix)
++                for head in tl.static_range(KV_HEADS):
++                    tl.store(
++                        packed_indices + (head * rows + r_offs[:, None]) * GROUPS + dest,
++                        group,
++                        mask=r_mask[:, None] & col_mask[None, :],
++                    )
++        for head in tl.static_range(KV_HEADS):
++            tl.store(counts + head * rows + r_offs, count, mask=r_mask)
++        rb += stride
++
+ 
+ @triton.jit
+ def _copy_qsa_compact_rows_kernel(source, target, row_stride, column_stride, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+@@ -178,6 +288,38 @@ def prepare_qsa_gbsa_inputs(
+             num_warps=1,
+         )
+         compact_indices = contiguous
++    if (
++        query_start_loc is not None
++        and not saved_row_lengths
++        and rows >= _GBSA_PREP_2D_MIN_ROWS
++        and group_block <= 512
++        and GBSA_COMPRESS_RATIO == triton.next_power_of_2(GBSA_COMPRESS_RATIO)
++        and _supports_persistent_triton()
++    ):
++        num_row_blocks = (rows + _GBSA_PREP_2D_ROWS_PER_BLOCK - 1) // _GBSA_PREP_2D_ROWS_PER_BLOCK
++        grid = (_get_vectorcore_grid(num_row_blocks),)
++        _prepare_qsa_gbsa_rows_2d_kernel[grid](
++            compact_indices,
++            logical_positions,
++            seq_lens,
++            token_to_req,
++            sparse_idx,
++            sparse_count,
++            compact_indices.stride(0),
++            compact_indices.stride(1),
++            logical_positions.stride(0),
++            seq_lens.stride(0),
++            token_to_req.stride(0),
++            block_table.shape[0],
++            rows,
++            COMPRESS_RATIO=GBSA_COMPRESS_RATIO,
++            GROUPS=groups,
++            GROUP_BLOCK=group_block,
++            KV_HEADS=num_kv_heads,
++            ROWS_PER_BLOCK=_GBSA_PREP_2D_ROWS_PER_BLOCK,
++            SORT_COMPLETE_GROUPS=sort_complete_groups,
++        )
++        return sparse_idx, sparse_count, visible, cu_query, row_table
+     _prepare_qsa_gbsa_rows_kernel[(rows,)](
+         compact_indices,
+         logical_positions,
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/hc.py b/vllm_ascend/ops/triton/qwen4_exp/hc.py
+index ec1be304bd17..b1d0a22904b2 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/hc.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/hc.py
+@@ -19,8 +19,11 @@
+ from vllm_ascend.device.device_config import get_ascend_device_type
+ from vllm_ascend.device.hardware import AscendDeviceType
+ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+ 
+ _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
++_HC_COMBINE_FINAL_MAX_FULL_ROW_BLOCK = 4096
++_HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS = 64
+ 
+ 
+ @lru_cache(maxsize=1)
+@@ -612,6 +615,128 @@ def _hc_combine_final_rowpair_kernel(
+                 )
+ 
+ 
++@triton.jit(do_not_specialize=["rows", "block_rows"])
++def _hc_combine_final_persistent_kernel(
++    residual_ptr,
++    block_output_ptr,
++    injection_ptr,
++    output_ptr,
++    rows,
++    stride_residual_row,
++    stride_block_row,
++    stride_injection_row,
++    stride_output_row,
++    block_rows,
++    GROUP_DIM: tl.constexpr,
++    HC_COUNT: tl.constexpr,
++    HAS_INJECTION: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    VECTORIZE_STREAMS: tl.constexpr,
++) -> None:
++    """Persistent combine_final reusing each block_output row across all HC streams."""
++    pid = tl.program_id(0).to(tl.int64)
++    stride = tl.num_programs(0).to(tl.int64)
++    num_tiles = tl.cdiv(GROUP_DIM, BLOCK_SIZE)
++    total_tasks = rows.to(tl.int64) * num_tiles
++    if VECTORIZE_STREAMS:
++        streams = tl.arange(0, HC_COUNT)[:, None]
++    task = pid
++    while task < total_tasks:
++        row = task // num_tiles
++        tile = task % num_tiles
++        row_has_block = row < block_rows
++        if VECTORIZE_STREAMS:
++            inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
++            mask = inner_offsets < GROUP_DIM
++            offsets = streams * GROUP_DIM + inner_offsets
++            block_output = tl.load(
++                block_output_ptr + row * stride_block_row + inner_offsets,
++                mask=mask & row_has_block,
++                other=0.0,
++            ).to(tl.float32)
++            residual = tl.load(
++                residual_ptr + row * stride_residual_row + offsets,
++                mask=mask,
++                other=0.0,
++            ).to(tl.float32)
++            if HAS_INJECTION:
++                injection = tl.load(injection_ptr + row * stride_injection_row + streams).to(tl.float32)
++                combined = residual + block_output * injection
++            else:
++                combined = residual + block_output
++            tl.store(
++                output_ptr + row * stride_output_row + offsets,
++                combined,
++                mask=mask,
++            )
++        else:
++            inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++            mask = inner_offsets < GROUP_DIM
++            block_output = tl.load(
++                block_output_ptr + row * stride_block_row + inner_offsets,
++                mask=mask & row_has_block,
++                other=0.0,
++            ).to(tl.float32)
++            for stream in tl.static_range(0, HC_COUNT):
++                offsets = stream * GROUP_DIM + inner_offsets
++                residual = tl.load(
++                    residual_ptr + row * stride_residual_row + offsets,
++                    mask=mask,
++                    other=0.0,
++                ).to(tl.float32)
++                if HAS_INJECTION:
++                    injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
++                    combined = residual + block_output * injection
++                else:
++                    combined = residual + block_output
++                tl.store(
++                    output_ptr + row * stride_output_row + offsets,
++                    combined,
++                    mask=mask,
++                )
++        task += stride
++
++
++def _launch_hc_combine_final_persistent(
++    residual: torch.Tensor,
++    block_output: torch.Tensor,
++    injection: torch.Tensor | None,
++    hc_count: int,
++    rows: int,
++    group_dim: int,
++    block_rows: int,
++) -> torch.Tensor:
++    output = residual.new_empty(residual.shape)
++    if rows and group_dim:
++        block_size = (
++            triton.next_power_of_2(group_dim)
++            if group_dim <= _HC_COMBINE_FINAL_MAX_FULL_ROW_BLOCK
++            else _HC_COMBINE_FINAL_BLOCK_SIZE
++        )
++        vectorize_streams = hc_count == triton.next_power_of_2(hc_count) and hc_count * block_size <= 16384
++        num_tiles = triton.cdiv(group_dim, block_size)
++        init_device_properties_triton()
++        grid = (min(rows * num_tiles, get_vectorcore_num()),)
++        _hc_combine_final_persistent_kernel[grid](
++            residual,
++            block_output,
++            residual if injection is None else injection,
++            output,
++            rows,
++            residual.stride(0),
++            block_output.stride(0),
++            0 if injection is None else injection.stride(0),
++            output.stride(0),
++            block_rows,
++            GROUP_DIM=group_dim,
++            HC_COUNT=hc_count,
++            HAS_INJECTION=injection is not None,
++            BLOCK_SIZE=block_size,
++            VECTORIZE_STREAMS=vectorize_streams,
++        )
++    return output
++
++
+ def _hc_combine_final_rowpair(
+     residual: torch.Tensor,
+     block_output: torch.Tensor,
+@@ -623,6 +748,10 @@ def _hc_combine_final_rowpair(
+     """Launch the row-pair path with metadata validated by the caller."""
+     if group_dim == 0:
+         return residual.new_empty(residual.shape)
++    if rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS and get_current_hardware_profile().supports(
++        HardwareCapability.QWEN4EXP_PERSISTENT_TRITON
++    ):
++        return _launch_hc_combine_final_persistent(residual, block_output, injection, hc_count, rows, group_dim, rows)
+     output = residual.new_empty(residual.shape)
+     if rows:
+         full = 1 << (group_dim.bit_length() - 1)
+@@ -673,6 +802,14 @@ def _hc_combine_final(
+         and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
+     ):
+         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
++    if (
++        rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS
++        and group_dim
++        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_PERSISTENT_TRITON)
++    ):
++        return _launch_hc_combine_final_persistent(
++            residual, block_output, injection, hc_count, rows, group_dim, block_rows
++        )
+     output = residual.new_empty(residual.shape)
+     if rows:
+         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/qsa.py b/vllm_ascend/ops/triton/qwen4_exp/qsa.py
+index 29b60c29b771..f657a7b44030 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/qsa.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/qsa.py
+@@ -36,6 +36,308 @@
+ _INDEXER_SMALL_TILE_ROWS = 8
+ _INDEXER_LARGE_TILE_ROWS = 32
+ _INDEXER_LARGE_TILE_THRESHOLD = 1024
++_QSA_PACK_2D_ROWS_PER_BLOCK = 16
++_QSA_COMPRESS_PERSISTENT_MIN_ROWS = 64
++
++
++def _supports_persistent_triton() -> bool:
++    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++
++    return get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_PERSISTENT_TRITON)
++
++
++def _get_vectorcore_grid(num_tasks: int) -> int:
++    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
++
++    init_device_properties_triton()
++    return min(num_tasks, get_vectorcore_num())
++
++
++@triton.jit(do_not_specialize=("rows", "num_requests"))
++def _pack_qsa_group_indices_2d_kernel(
++    block_indices_ptr,
++    query_positions_ptr,
++    sequence_lengths_ptr,
++    token_to_req_ptr,
++    output_ptr,
++    stride_blocks_row,
++    stride_blocks_column,
++    stride_sequence_lengths,
++    stride_output_row,
++    stride_output_column,
++    rows,
++    num_requests,
++    BLOCK_TOPK: tl.constexpr,
++    COMPRESS_RATIO: tl.constexpr,
++    ROWS_PER_BLOCK: tl.constexpr,
++) -> None:
++    """2D-tiled persistent group index packing (power-of-2 BLOCK_TOPK & COMPRESS_RATIO)."""
++    pid = tl.program_id(0).to(tl.int64)
++    stride = tl.num_programs(0).to(tl.int64)
++    cols = tl.arange(0, BLOCK_TOPK)
++    tail_cols = tl.arange(0, COMPRESS_RATIO)
++    tail_valid_col = tail_cols < (COMPRESS_RATIO - 1)
++    num_row_blocks = tl.cdiv(rows, ROWS_PER_BLOCK)
++
++    rb = pid
++    while rb < num_row_blocks:
++        r_offs = rb * ROWS_PER_BLOCK + tl.arange(0, ROWS_PER_BLOCK)
++        r_mask = r_offs < rows
++        q_pos = tl.load(query_positions_ptr + r_offs, mask=r_mask, other=0)
++        req = tl.load(token_to_req_ptr + r_offs, mask=r_mask, other=0)
++        safe_req = tl.minimum(tl.maximum(req, 0), num_requests - 1)
++        seq_len = tl.load(
++            sequence_lengths_ptr + safe_req * stride_sequence_lengths,
++            mask=r_mask & (req >= 0) & (req < num_requests),
++            other=0,
++        )
++        comp_groups = tl.minimum(
++            tl.minimum((q_pos + 1) // COMPRESS_RATIO, seq_len // COMPRESS_RATIO),
++            BLOCK_TOPK,
++        )
++        comp_groups = tl.maximum(comp_groups, 0).to(tl.int32)
++
++        in_ptrs = block_indices_ptr + r_offs[:, None] * stride_blocks_row + cols[None, :] * stride_blocks_column
++        g_mask = r_mask[:, None] & (cols[None, :] < comp_groups[:, None])
++        groups = tl.load(in_ptrs, mask=g_mask, other=-1)
++        out_ptrs = output_ptr + r_offs[:, None] * stride_output_row + cols[None, :] * stride_output_column
++        tl.store(out_ptrs, groups, mask=r_mask[:, None])
++
++        tail_start = ((q_pos + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
++        tail_count = tl.minimum((q_pos + 1) - tail_start, COMPRESS_RATIO - 1)
++        valid_tail_count = tl.maximum(tl.minimum(tail_count, seq_len - tail_start), 0).to(tl.int32)
++        tails = tail_start.to(tl.int32)[:, None] + tail_cols[None, :]
++        t_valid = tail_valid_col[None, :] & (tail_cols[None, :] < valid_tail_count[:, None])
++        packed_tail = tl.where(t_valid, tails, -1)
++        tail_out_ptrs = (
++            output_ptr
++            + r_offs[:, None] * stride_output_row
++            + (BLOCK_TOPK + tail_cols[None, :]) * stride_output_column
++        )
++        tl.store(tail_out_ptrs, packed_tail, mask=r_mask[:, None] & tail_valid_col[None, :])
++        rb += stride
++
++
++@triton.jit(do_not_specialize=("num_rows", "num_compressor_state_blocks", "num_requests"))
++def _compress_qsa_groups_fused_persistent_kernel(
++    raw_keys_ptr,
++    raw_positions_ptr,
++    compressor_state_cache_ptr,
++    rope_cache_ptr,
++    compressor_state_table_ptr,
++    token_to_req_ptr,
++    query_start_loc_ptr,
++    logical_positions_ptr,
++    compressed_slots_ptr,
++    stride_raw_row,
++    stride_raw_dim,
++    stride_raw_positions_row,
++    stride_raw_positions_dim,
++    stride_compressor_state_block,
++    stride_compressor_state_token,
++    stride_compressor_state_dim,
++    stride_rope_block,
++    stride_rope_token,
++    stride_rope_dim,
++    stride_compressor_state_table_req,
++    stride_compressed_slots,
++    num_rows,
++    num_compressor_state_blocks,
++    num_requests,
++    COMPRESSOR_STATE_SIZE: tl.constexpr,
++    COMPRESS_RATIO: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    LOAD_ROPE_POSITIONS: tl.constexpr,
++    norm_weight_ptr,
++    rotary_cache_ptr,
++    compressed_cache_ptr,
++    ROTARY_CACHE_ROWS: tl.constexpr,
++    ROTARY_CACHE_STRIDE: tl.constexpr,
++    COMPRESSED_STRIDE_BLOCK: tl.constexpr,
++    COMPRESSED_STRIDE_TOKEN: tl.constexpr,
++    COMPRESSED_STRIDE_DIM: tl.constexpr,
++    COMPRESSED_PAGE_SIZE: tl.constexpr,
++    COMPRESSED_NUM_SLOTS: tl.constexpr,
++    NORM_EPS: tl.constexpr = 1e-6,
++    ROTARY_DIM: tl.constexpr = _FUSED_ROPE_DIM,
++    MROPE_SECTION_H: tl.constexpr = _FUSED_MROPE_SECTIONS[1],
++    MROPE_SECTION_W: tl.constexpr = _FUSED_MROPE_SECTIONS[2],
++) -> None:
++    """Persistent fused compress+norm+MRoPE+store avoiding tl.gather and skipping non-group rows."""
++    pid = tl.program_id(0).to(tl.int64)
++    stride = tl.num_programs(0).to(tl.int64)
++    HALF_ROPE: tl.constexpr = ROTARY_DIM // 2
++    TAIL_DIM: tl.constexpr = HEAD_DIM - ROTARY_DIM
++    d32 = tl.arange(0, HALF_ROPE)
++    d32_hi = d32 + HALF_ROPE
++    d64_tail = tl.arange(0, TAIL_DIM) + ROTARY_DIM
++    g_offs = tl.arange(0, COMPRESS_RATIO)
++
++    w0 = tl.load(norm_weight_ptr + d32).to(tl.float32) + 1.0
++    w1 = tl.load(norm_weight_ptr + d32_hi).to(tl.float32) + 1.0
++    wt = tl.load(norm_weight_ptr + d64_tail).to(tl.float32) + 1.0
++    axis32 = tl.where(
++        (d32 % 3 == 1) & (d32 < 3 * MROPE_SECTION_H),
++        1,
++        tl.where((d32 % 3 == 2) & (d32 < 3 * MROPE_SECTION_W), 2, 0),
++    )
++
++    row = pid
++    while row < num_rows:
++        compressed_slot = tl.load(compressed_slots_ptr + row * stride_compressed_slots)
++        if (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS):
++            request = tl.load(token_to_req_ptr + row)
++            end_position = tl.load(logical_positions_ptr + row)
++            valid_request = (request >= 0) & (request < num_requests)
++            safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
++            query_row_start = tl.load(query_start_loc_ptr + safe_request, mask=valid_request, other=0)
++            query_row_end = tl.load(query_start_loc_ptr + safe_request + 1, mask=valid_request, other=0)
++            chunk_start_position = end_position - (row - query_row_start)
++            valid_row = (
++                valid_request
++                & (row >= query_row_start)
++                & (row < query_row_end)
++                & (end_position >= COMPRESS_RATIO - 1)
++            )
++            first_position = end_position - COMPRESS_RATIO + 1
++            if valid_row & (first_position >= chunk_start_position) & (row >= COMPRESS_RATIO - 1):
++                raw_first = row - (COMPRESS_RATIO - 1)
++                r_rows = raw_first + g_offs[:, None]
++                a0 = tl.sum(
++                    tl.load(raw_keys_ptr + r_rows * stride_raw_row + d32[None, :] * stride_raw_dim).to(tl.float32),
++                    axis=0,
++                )
++                a1 = tl.sum(
++                    tl.load(raw_keys_ptr + r_rows * stride_raw_row + d32_hi[None, :] * stride_raw_dim).to(tl.float32),
++                    axis=0,
++                )
++                at = tl.sum(
++                    tl.load(raw_keys_ptr + r_rows * stride_raw_row + d64_tail[None, :] * stride_raw_dim).to(tl.float32),
++                    axis=0,
++                )
++                if LOAD_ROPE_POSITIONS:
++                    raw_pos_base = raw_positions_ptr + raw_first * stride_raw_positions_row
++                    pt = tl.load(raw_pos_base + 0 * stride_raw_positions_dim)
++                    ph = tl.load(raw_pos_base + 1 * stride_raw_positions_dim)
++                    pw = tl.load(raw_pos_base + 2 * stride_raw_positions_dim)
++                else:
++                    pt = first_position
++                    ph = first_position
++                    pw = first_position
++            else:
++                cs_blk = tl.load(
++                    compressor_state_table_ptr + safe_request * stride_compressor_state_table_req,
++                    mask=valid_request,
++                    other=-1,
++                )
++                valid_cs = (cs_blk >= 0) & (cs_blk < num_compressor_state_blocks)
++                safe_cs = tl.maximum(cs_blk, 0).to(tl.int64)
++                a0 = tl.zeros((HALF_ROPE,), dtype=tl.float32)
++                a1 = tl.zeros((HALF_ROPE,), dtype=tl.float32)
++                at = tl.zeros((TAIL_DIM,), dtype=tl.float32)
++                for g in tl.static_range(0, COMPRESS_RATIO):
++                    pos = end_position - (COMPRESS_RATIO - 1 - g)
++                    use_raw = pos >= chunk_start_position
++                    raw_r = query_row_start + pos - chunk_start_position
++                    m_raw = (
++                        valid_row & use_raw & (raw_r >= query_row_start) & (raw_r < query_row_end) & (raw_r < num_rows)
++                    )
++                    safe_raw_r = tl.minimum(tl.maximum(raw_r, 0), num_rows - 1).to(tl.int64)
++                    m_cs = valid_row & (~use_raw) & valid_cs
++                    cs_tok = (tl.maximum(pos, 0) % COMPRESSOR_STATE_SIZE).to(tl.int64)
++                    cs_base = safe_cs * stride_compressor_state_block + cs_tok * stride_compressor_state_token
++                    raw_key_base = raw_keys_ptr + safe_raw_r * stride_raw_row
++                    cs_key_base = compressor_state_cache_ptr + cs_base
++                    a0 += tl.where(
++                        use_raw,
++                        tl.load(raw_key_base + d32 * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
++                        tl.load(cs_key_base + d32 * stride_compressor_state_dim, mask=m_cs, other=0.0).to(tl.float32),
++                    )
++                    a1 += tl.where(
++                        use_raw,
++                        tl.load(raw_key_base + d32_hi * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
++                        tl.load(cs_key_base + d32_hi * stride_compressor_state_dim, mask=m_cs, other=0.0).to(
++                            tl.float32
++                        ),
++                    )
++                    at += tl.where(
++                        use_raw,
++                        tl.load(raw_key_base + d64_tail * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
++                        tl.load(cs_key_base + d64_tail * stride_compressor_state_dim, mask=m_cs, other=0.0).to(
++                            tl.float32
++                        ),
++                    )
++                if LOAD_ROPE_POSITIONS:
++                    f_raw = first_position >= chunk_start_position
++                    rf = query_row_start + first_position - chunk_start_position
++                    m_fr = valid_row & f_raw & (rf >= query_row_start) & (rf < query_row_end) & (rf < num_rows)
++                    safe_rf = tl.minimum(tl.maximum(rf, 0), num_rows - 1).to(tl.int64)
++                    m_fc = valid_row & (~f_raw) & valid_cs
++                    fc_tok = (tl.maximum(first_position, 0) % COMPRESSOR_STATE_SIZE).to(tl.int64)
++                    fc_base = safe_cs * stride_rope_block + fc_tok * stride_rope_token
++                    raw_pos_rf_base = raw_positions_ptr + safe_rf * stride_raw_positions_row
++                    pt = tl.where(
++                        f_raw,
++                        tl.load(raw_pos_rf_base + 0 * stride_raw_positions_dim, mask=m_fr, other=0),
++                        tl.load(rope_cache_ptr + fc_base + 0 * stride_rope_dim, mask=m_fc, other=0),
++                    )
++                    ph = tl.where(
++                        f_raw,
++                        tl.load(raw_pos_rf_base + 1 * stride_raw_positions_dim, mask=m_fr, other=0),
++                        tl.load(rope_cache_ptr + fc_base + 1 * stride_rope_dim, mask=m_fc, other=0),
++                    )
++                    pw = tl.where(
++                        f_raw,
++                        tl.load(raw_pos_rf_base + 2 * stride_raw_positions_dim, mask=m_fr, other=0),
++                        tl.load(rope_cache_ptr + fc_base + 2 * stride_rope_dim, mask=m_fc, other=0),
++                    )
++                else:
++                    pt = first_position
++                    ph = first_position
++                    pw = first_position
++                pt = tl.where(valid_row, pt, 0)
++                ph = tl.where(valid_row, ph, 0)
++                pw = tl.where(valid_row, pw, 0)
++
++            p0 = (a0 / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
++            p1 = (a1 / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
++            pt_v = (at / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
++            var = (tl.sum(p0 * p0, axis=0) + tl.sum(p1 * p1, axis=0) + tl.sum(pt_v * pt_v, axis=0)) / HEAD_DIM
++            inv_rms = tl.rsqrt(var + NORM_EPS)
++            n0 = (p0 * inv_rms * w0).to(tl.bfloat16)
++            n1 = (p1 * inv_rms * w1).to(tl.bfloat16)
++            nt = (pt_v * inv_rms * wt).to(tl.bfloat16)
++
++            pt = tl.minimum(tl.maximum(pt, 0), ROTARY_CACHE_ROWS - 1).to(tl.int64)
++            ph = tl.minimum(tl.maximum(ph, 0), ROTARY_CACHE_ROWS - 1).to(tl.int64)
++            pw = tl.minimum(tl.maximum(pw, 0), ROTARY_CACHE_ROWS - 1).to(tl.int64)
++
++            cos_t = tl.load(rotary_cache_ptr + pt * ROTARY_CACHE_STRIDE + d32).to(tl.float32)
++            sin_t = tl.load(rotary_cache_ptr + pt * ROTARY_CACHE_STRIDE + d32_hi).to(tl.float32)
++            if (pt == ph) & (pt == pw):
++                cos32 = cos_t
++                sin32 = sin_t
++            else:
++                cos_h = tl.load(rotary_cache_ptr + ph * ROTARY_CACHE_STRIDE + d32).to(tl.float32)
++                sin_h = tl.load(rotary_cache_ptr + ph * ROTARY_CACHE_STRIDE + d32_hi).to(tl.float32)
++                cos_w = tl.load(rotary_cache_ptr + pw * ROTARY_CACHE_STRIDE + d32).to(tl.float32)
++                sin_w = tl.load(rotary_cache_ptr + pw * ROTARY_CACHE_STRIDE + d32_hi).to(tl.float32)
++                cos32 = tl.where(axis32 == 1, cos_h, tl.where(axis32 == 2, cos_w, cos_t))
++                sin32 = tl.where(axis32 == 1, sin_h, tl.where(axis32 == 2, sin_w, sin_t))
++
++            r0 = ((n0 * cos32).to(tl.bfloat16) + (-(n1 * sin32).to(tl.bfloat16))).to(tl.bfloat16)
++            r1 = ((n1 * cos32).to(tl.bfloat16) + (n0 * sin32).to(tl.bfloat16)).to(tl.bfloat16)
++
++            slot = compressed_slot.to(tl.int64)
++            dst = (
++                compressed_cache_ptr
++                + (slot // COMPRESSED_PAGE_SIZE) * COMPRESSED_STRIDE_BLOCK
++                + (slot % COMPRESSED_PAGE_SIZE) * COMPRESSED_STRIDE_TOKEN
++            )
++            tl.store(dst + d32 * COMPRESSED_STRIDE_DIM, r0)
++            tl.store(dst + d32_hi * COMPRESSED_STRIDE_DIM, r1)
++            tl.store(dst + d64_tail * COMPRESSED_STRIDE_DIM, nt)
++        row += stride
+ 
+ 
+ @triton.jit
+@@ -469,6 +771,58 @@ def pack_qsa_group_indices_npu(
+         source_row_map_arg = slots if source_row_map is None else source_row_map
+         block_size = triton.next_power_of_2(max(output_width, key.shape[1]))
+         launch_rows = max(block_indices.shape[0], num_updates)
++        kv_width = key.shape[1]
++        if (
++            launch_rows >= 32
++            and block_topk <= 512
++            and block_topk == triton.next_power_of_2(block_topk)
++            and compress_ratio <= 16
++            and compress_ratio == triton.next_power_of_2(compress_ratio)
++            and kv_width <= 512
++            and kv_width == triton.next_power_of_2(kv_width)
++            and _supports_persistent_triton()
++        ):
++            grid = (_get_vectorcore_grid(triton.cdiv(launch_rows, _QSA_PACK_2D_ROWS_PER_BLOCK)),)
++            _pack_qsa_group_indices_and_store_kv_2d_kernel[grid](
++                block_indices,
++                query_positions,
++                sequence_lengths,
++                token_to_req,
++                out,
++                key,
++                value,
++                key_cache,
++                value_cache,
++                slots,
++                source_row_map_arg,
++                block_indices.stride(0),
++                block_indices.stride(1),
++                sequence_lengths.stride(0),
++                out.stride(0),
++                out.stride(1),
++                key.stride(0),
++                key.stride(1),
++                value.stride(0),
++                value.stride(1),
++                key_cache.stride(0),
++                key_cache.stride(1),
++                key_cache.stride(3),
++                value_cache.stride(0),
++                value_cache.stride(1),
++                value_cache.stride(3),
++                block_indices.shape[0],
++                num_updates,
++                sequence_lengths.shape[0],
++                key_cache.shape[0],
++                min(key.shape[0], value.shape[0]),
++                PAGE_SIZE=key_cache.shape[1],
++                BLOCK_TOPK=block_topk,
++                COMPRESS_RATIO=compress_ratio,
++                KV_WIDTH=kv_width,
++                ROWS_PER_BLOCK=_QSA_PACK_2D_ROWS_PER_BLOCK,
++                USE_SOURCE_ROW_MAP=source_row_map is not None,
++            )
++            return out
+         _pack_qsa_group_indices_and_store_kv_kernel[(launch_rows,)](
+             block_indices,
+             query_positions,
+@@ -511,7 +865,35 @@ def pack_qsa_group_indices_npu(
+             num_warps=4,
+         )
+         return out
+-    _pack_qsa_group_indices_kernel[(block_indices.shape[0],)](
++    rows = block_indices.shape[0]
++    if (
++        rows >= 32
++        and block_topk <= 512
++        and block_topk == triton.next_power_of_2(block_topk)
++        and compress_ratio <= 16
++        and compress_ratio == triton.next_power_of_2(compress_ratio)
++        and _supports_persistent_triton()
++    ):
++        grid = (_get_vectorcore_grid(triton.cdiv(rows, _QSA_PACK_2D_ROWS_PER_BLOCK)),)
++        _pack_qsa_group_indices_2d_kernel[grid](
++            block_indices,
++            query_positions,
++            sequence_lengths,
++            token_to_req,
++            out,
++            block_indices.stride(0),
++            block_indices.stride(1),
++            sequence_lengths.stride(0),
++            out.stride(0),
++            out.stride(1),
++            rows,
++            sequence_lengths.shape[0],
++            BLOCK_TOPK=block_topk,
++            COMPRESS_RATIO=compress_ratio,
++            ROWS_PER_BLOCK=_QSA_PACK_2D_ROWS_PER_BLOCK,
++        )
++        return out
++    _pack_qsa_group_indices_kernel[(rows,)](
+         block_indices,
+         query_positions,
+         sequence_lengths,
+@@ -522,7 +904,7 @@ def pack_qsa_group_indices_npu(
+         sequence_lengths.stride(0),
+         out.stride(0),
+         out.stride(1),
+-        block_indices.shape[0],
++        rows,
+         sequence_lengths.shape[0],
+         BLOCK_TOPK=block_topk,
+         COMPRESS_RATIO=compress_ratio,
+@@ -786,6 +1168,62 @@ def qsa_compress_groups_with_ratio(
+     else:
+         compressed_codes, compressed_scales = compressed_cache, None
+     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
++    if (
++        fuse_norm_store
++        and not fuse_c8_store
++        and source_row_map is None
++        and rows >= _QSA_COMPRESS_PERSISTENT_MIN_ROWS
++        and raw_keys.shape[2] == _FUSED_INDEX_HEAD_DIM
++        and compress_ratio <= 16
++        and compress_ratio == triton.next_power_of_2(compress_ratio)
++        and _supports_persistent_triton()
++    ):
++        assert norm_weight is not None and rotary_cache is not None and compressed_codes is not None
++        _compress_qsa_groups_fused_persistent_kernel[(_get_vectorcore_grid(rows),)](
++            raw_keys,
++            raw_positions,
++            compressor_state_cache,
++            rope_cache,
++            compressor_state_block_table,
++            token_to_req.contiguous(),
++            query_start_loc.contiguous(),
++            logical_positions.contiguous(),
++            compressed_slots,
++            raw_keys.stride(0),
++            raw_keys.stride(2),
++            raw_positions.stride(0),
++            raw_positions.stride(2),
++            compressor_state_cache.stride(0),
++            compressor_state_cache.stride(1),
++            compressor_state_cache.stride(3),
++            rope_cache.stride(0),
++            rope_cache.stride(1),
++            rope_cache.stride(3),
++            compressor_state_block_table.stride(0),
++            compressed_slots.stride(0),
++            rows,
++            compressor_state_cache.shape[0],
++            num_requests,
++            COMPRESSOR_STATE_SIZE=compressor_state_cache.shape[1],
++            COMPRESS_RATIO=compress_ratio,
++            HEAD_DIM=_FUSED_INDEX_HEAD_DIM,
++            LOAD_ROPE_POSITIONS=load_rope_positions,
++            norm_weight_ptr=norm_weight,
++            rotary_cache_ptr=rotary_cache,
++            compressed_cache_ptr=compressed_codes,
++            ROTARY_CACHE_ROWS=rotary_cache.shape[0],
++            ROTARY_CACHE_STRIDE=rotary_cache.stride(0),
++            COMPRESSED_STRIDE_BLOCK=compressed_codes.stride(0),
++            COMPRESSED_STRIDE_TOKEN=compressed_codes.stride(1),
++            COMPRESSED_STRIDE_DIM=compressed_codes.stride(3),
++            COMPRESSED_PAGE_SIZE=compressed_codes.shape[1],
++            COMPRESSED_NUM_SLOTS=compressed_codes.shape[0] * compressed_codes.shape[1],
++            NORM_EPS=norm_eps,
++            ROTARY_DIM=_FUSED_ROPE_DIM,
++            MROPE_SECTION_H=_FUSED_MROPE_SECTIONS[1],
++            MROPE_SECTION_W=_FUSED_MROPE_SECTIONS[2],
++        )
++        return None
+     # Reuse the pooling path's fixed 4-warp launch for the fused row program;
+     # this change does not introduce or claim a new hardware-tuned setting.
+     _compress_qsa_groups_kernel[(rows,)](
+@@ -855,6 +1293,131 @@ def qsa_compress_groups_with_ratio(
+     return None if fuse_norm_store else (pooled, first_positions)
+ 
+ 
++@triton.jit(do_not_specialize=("rows", "num_store_rows", "num_requests", "num_blocks", "source_rows"))
++def _pack_qsa_group_indices_and_store_kv_2d_kernel(
++    block_indices_ptr,
++    query_positions_ptr,
++    sequence_lengths_ptr,
++    token_to_req_ptr,
++    output_ptr,
++    key_ptr,
++    value_ptr,
++    key_cache_ptr,
++    value_cache_ptr,
++    slots_ptr,
++    source_row_map_ptr,
++    stride_blocks_row,
++    stride_blocks_column,
++    stride_sequence_lengths,
++    stride_output_row,
++    stride_output_column,
++    stride_key_row,
++    stride_key_dim,
++    stride_value_row,
++    stride_value_dim,
++    stride_key_cache_block,
++    stride_key_cache_token,
++    stride_key_cache_dim,
++    stride_value_cache_block,
++    stride_value_cache_token,
++    stride_value_cache_dim,
++    rows,
++    num_store_rows,
++    num_requests,
++    num_blocks,
++    source_rows,
++    PAGE_SIZE: tl.constexpr,
++    BLOCK_TOPK: tl.constexpr,
++    COMPRESS_RATIO: tl.constexpr,
++    KV_WIDTH: tl.constexpr,
++    ROWS_PER_BLOCK: tl.constexpr,
++    USE_SOURCE_ROW_MAP: tl.constexpr,
++) -> None:
++    """2D-tiled persistent group index packing fused with KV cache scatter-store."""
++    pid = tl.program_id(0).to(tl.int64)
++    stride = tl.num_programs(0).to(tl.int64)
++    total_rows = tl.maximum(rows, num_store_rows)
++    num_row_blocks = tl.cdiv(total_rows, ROWS_PER_BLOCK)
++    cols = tl.arange(0, BLOCK_TOPK)
++    tail_cols = tl.arange(0, COMPRESS_RATIO)
++    tail_valid_col = tail_cols < (COMPRESS_RATIO - 1)
++    kv_cols = tl.arange(0, KV_WIDTH)
++    cache_capacity = num_blocks * PAGE_SIZE
++
++    rb = pid
++    while rb < num_row_blocks:
++        base_row = rb * ROWS_PER_BLOCK
++        r_offs = base_row + tl.arange(0, ROWS_PER_BLOCK)
++
++        if base_row < rows:
++            r_mask = r_offs < rows
++            q_pos = tl.load(query_positions_ptr + r_offs, mask=r_mask, other=0)
++            req = tl.load(token_to_req_ptr + r_offs, mask=r_mask, other=-1)
++            safe_req = tl.minimum(tl.maximum(req, 0), num_requests - 1)
++            seq_len = tl.load(
++                sequence_lengths_ptr + safe_req * stride_sequence_lengths,
++                mask=r_mask & (req >= 0) & (req < num_requests),
++                other=0,
++            )
++            comp_groups = tl.minimum(
++                tl.minimum((q_pos + 1) // COMPRESS_RATIO, seq_len // COMPRESS_RATIO),
++                BLOCK_TOPK,
++            )
++            comp_groups = tl.maximum(comp_groups, 0).to(tl.int32)
++
++            in_ptrs = block_indices_ptr + r_offs[:, None] * stride_blocks_row + cols[None, :] * stride_blocks_column
++            g_mask = r_mask[:, None] & (cols[None, :] < comp_groups[:, None])
++            groups = tl.load(in_ptrs, mask=g_mask, other=-1)
++            out_ptrs = output_ptr + r_offs[:, None] * stride_output_row + cols[None, :] * stride_output_column
++            tl.store(out_ptrs, groups, mask=r_mask[:, None])
++
++            tail_start = ((q_pos + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
++            tail_count = tl.minimum((q_pos + 1) - tail_start, COMPRESS_RATIO - 1)
++            valid_tail_count = tl.maximum(tl.minimum(tail_count, seq_len - tail_start), 0).to(tl.int32)
++            tails = tail_start.to(tl.int32)[:, None] + tail_cols[None, :]
++            t_valid = tail_valid_col[None, :] & (tail_cols[None, :] < valid_tail_count[:, None])
++            packed_tail = tl.where(t_valid, tails, -1)
++            tail_out_ptrs = (
++                output_ptr
++                + r_offs[:, None] * stride_output_row
++                + (BLOCK_TOPK + tail_cols[None, :]) * stride_output_column
++            )
++            tl.store(tail_out_ptrs, packed_tail, mask=r_mask[:, None] & tail_valid_col[None, :])
++
++        if base_row < num_store_rows:
++            # Use 1D contiguous row DMA for scattered cache slots so Triton-Ascend
++            # lowers each row to a vector copy instead of element-wise scalar scatter.
++            for r_i in tl.static_range(ROWS_PER_BLOCK):
++                cur_row = base_row + r_i
++                if cur_row < num_store_rows:
++                    slot = tl.load(slots_ptr + cur_row)
++                    src_row = cur_row
++                    if USE_SOURCE_ROW_MAP:
++                        src_row = tl.load(source_row_map_ptr + cur_row)
++                    if (slot >= 0) & (slot < cache_capacity) & (src_row >= 0) & (src_row < source_rows):
++                        safe_src = src_row.to(tl.int64)
++                        safe_slot = slot.to(tl.int64)
++                        blk = safe_slot // PAGE_SIZE
++                        tok = safe_slot % PAGE_SIZE
++                        key_vals = tl.load(key_ptr + safe_src * stride_key_row + kv_cols * stride_key_dim)
++                        val_vals = tl.load(value_ptr + safe_src * stride_value_row + kv_cols * stride_value_dim)
++                        tl.store(
++                            key_cache_ptr
++                            + blk * stride_key_cache_block
++                            + tok * stride_key_cache_token
++                            + kv_cols * stride_key_cache_dim,
++                            key_vals,
++                        )
++                        tl.store(
++                            value_cache_ptr
++                            + blk * stride_value_cache_block
++                            + tok * stride_value_cache_token
++                            + kv_cols * stride_value_cache_dim,
++                            val_vals,
++                        )
++        rb += stride
++
++
+ @triton.jit
+ def _pack_qsa_group_indices_and_store_kv_kernel(
+     block_indices_ptr,
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/qsa_rmsnorm_mrope.py b/vllm_ascend/ops/triton/qwen4_exp/qsa_rmsnorm_mrope.py
+index 451942f3e47f..895fc12899cd 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/qsa_rmsnorm_mrope.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/qsa_rmsnorm_mrope.py
+@@ -2,7 +2,7 @@
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
+-from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice
++from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, insert_slice
+ 
+ 
+ def _validate_rope_positions(
+@@ -24,7 +24,9 @@ def _validate_rope_positions(
+         raise ValueError("QSA positions, rotary cache and input must share a device")
+ 
+ 
+-@triton.jit(do_not_specialize=["position_stride_axis", "position_stride_token", "cache_rows"])
++@triton.jit(
++    do_not_specialize=["position_stride_axis", "position_stride_token", "cache_rows", "num_tokens", "num_h_tiles"]
++)
+ def _qsa_rmsnorm_mrope_kernel(
+     input_ptr,
+     weight_ptr,
+@@ -51,70 +53,114 @@ def _qsa_rmsnorm_mrope_kernel(
+     position_stride_token,
+     cache_rows,
+     GATHER_CACHE: tl.constexpr,
++    num_tokens,
++    num_h_tiles,
+ ):
+-    token_id = tl.program_id(0)
+-    head_id = tl.program_id(1) * BLOCK_HEADS + tl.arange(0, BLOCK_HEADS)[:, None]
+-    # Use a row tile so Ascend can slice the normalized rotary lanes directly.
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    total_tasks = num_tokens * num_h_tiles
++    tasks_per_prog = (total_tasks + num_progs - 1) // num_progs
++    task_start = pid * tasks_per_prog
++    task_end = tl.minimum(task_start + tasks_per_prog, total_tasks)
++
++    # Hoist weight and constant lane masks outside the persistent token loop.
+     offsets = tl.arange(0, BLOCK_DIM)[None, :]
+-    mask = (offsets < HEAD_DIM) & (head_id < NUM_HEADS)
+-    input_row = input_ptr + token_id * input_stride_token + tl.minimum(head_id, NUM_HEADS - 1) * input_stride_head
+-    values = tl.load(input_row + offsets, mask=mask, other=0.0).to(tl.float32)
+-    weight = tl.load(weight_ptr + offsets * weight_stride, mask=offsets < HEAD_DIM, other=0.0).to(tl.float32) + 1.0
+-    variance = tl.sum(values * values, axis=1) / HEAD_DIM
+-    reciprocal_std = tl.rsqrt(variance + EPS)
+-    normalized = (values * reciprocal_std[:, None] * weight).to(tl.bfloat16)
++    dim_mask = offsets < HEAD_DIM
++    weight = tl.load(weight_ptr + offsets * weight_stride, mask=dim_mask, other=0.0).to(tl.float32) + 1.0
+ 
+     HALF_ROPE_DIM: tl.constexpr = ROPE_DIM // 2
+     rotary_offsets = tl.arange(0, HALF_ROPE_DIM)
+-    if GATHER_CACHE:
+-        if HAS_MROPE:
+-            # Pair indices cycle through t/h/w (0/1/2); each section count
+-            # becomes an interleaved index cutoff after multiplying by 3.
+-            h_mask = (rotary_offsets % 3 == 1) & (rotary_offsets < MROPE_SECTION_H * 3)
+-            w_mask = (rotary_offsets % 3 == 2) & (rotary_offsets < MROPE_SECTION_W * 3)
+-            axis = tl.where(h_mask, 1, tl.where(w_mask, 2, 0))
+-            position = tl.load(positions_ptr + axis * position_stride_axis + token_id * position_stride_token)
+-        else:
+-            # Keep the shared position scalar: an all-zero axis vector creates
+-            # a repeated-address gather unsupported by Triton Ascend lowering.
+-            position = tl.load(positions_ptr + token_id * position_stride_token)
+-        position = tl.minimum(tl.maximum(position, 0), cache_rows - 1)
+-        cache_row = cos_sin_ptr + position.to(tl.int64) * cos_sin_stride_token
+-        cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
+-        sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+-    elif HAS_MROPE:
++    if HAS_MROPE:
++        # Pair indices cycle through t/h/w (0/1/2); each section count
++        # becomes an interleaved index cutoff after multiplying by 3.
+         h_mask = (rotary_offsets % 3 == 1) & (rotary_offsets < MROPE_SECTION_H * 3)
+         w_mask = (rotary_offsets % 3 == 2) & (rotary_offsets < MROPE_SECTION_W * 3)
+-        cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
+-        cos_t = tl.load(cache_row + rotary_offsets).to(tl.float32)
+-        cos_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets).to(tl.float32)
+-        cos_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets).to(tl.float32)
+-        sin_t = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+-        sin_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+-        sin_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+-        cos = tl.where(h_mask, cos_h, tl.where(w_mask, cos_w, cos_t))
+-        sin = tl.where(h_mask, sin_h, tl.where(w_mask, sin_w, sin_t))
+-    else:
+-        cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
+-        cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
+-        sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+-    # Reuse the BF16-rounded normalization in registers. Keep the product
+-    # casts below: the decomposed BF16 RoPE rounds each product before adding.
+-    first = extract_slice(normalized, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+-    second = extract_slice(normalized, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+-    first_cos = (first * cos).to(tl.bfloat16)
+-    second_sin = (second * sin).to(tl.bfloat16)
+-    second_cos = (second * cos).to(tl.bfloat16)
+-    first_sin = (first * sin).to(tl.bfloat16)
+-    rotated_first = (first_cos - second_sin).to(tl.bfloat16)
+-    rotated_second = (second_cos + first_sin).to(tl.bfloat16)
+-
+-    output_row = output_ptr + token_id * output_stride_token + tl.minimum(head_id, NUM_HEADS - 1) * output_stride_head
+-    output = insert_slice(normalized, rotated_first, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+-    output = insert_slice(
+-        output, rotated_second, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
+-    )
+-    tl.store(output_row + offsets, output, mask=mask)
++
++    head_lane = tl.arange(0, BLOCK_HEADS)[:, None]
++    for task_id in range(task_start, task_end):
++        if num_h_tiles == 1:
++            token_id = task_id.to(tl.int64)
++            h_tile = 0
++        else:
++            token_i32 = task_id // num_h_tiles
++            token_id = token_i32.to(tl.int64)
++            h_tile = task_id - token_i32 * num_h_tiles
++
++        head_id = h_tile * BLOCK_HEADS + head_lane
++        head_safe = tl.minimum(head_id, NUM_HEADS - 1)
++        mask = dim_mask & (head_id < NUM_HEADS)
++        # Use a row tile so Ascend can slice the normalized rotary lanes directly.
++        input_row = input_ptr + token_id * input_stride_token + head_safe * input_stride_head
++        values = tl.load(input_row + offsets, mask=mask, other=0.0).to(tl.float32)
++        variance = tl.sum(values * values, axis=1) / HEAD_DIM
++        reciprocal_std = tl.rsqrt(variance + EPS)
++        normalized = (values * reciprocal_std[:, None] * weight).to(tl.bfloat16)
++
++        if GATHER_CACHE:
++            if HAS_MROPE:
++                pos_t_raw = tl.load(positions_ptr + token_id * position_stride_token)
++                pos_h_raw = tl.load(positions_ptr + position_stride_axis + token_id * position_stride_token)
++                pos_w_raw = tl.load(positions_ptr + 2 * position_stride_axis + token_id * position_stride_token)
++                pos_t = tl.minimum(tl.maximum(pos_t_raw, 0), cache_rows - 1).to(tl.int64)
++                cache_t = cos_sin_ptr + pos_t * cos_sin_stride_token
++                cos_t = tl.load(cache_t + rotary_offsets).to(tl.float32)
++                sin_t = tl.load(cache_t + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++                if (pos_t_raw == pos_h_raw) & (pos_t_raw == pos_w_raw):
++                    cos = cos_t
++                    sin = sin_t
++                else:
++                    pos_h = tl.minimum(tl.maximum(pos_h_raw, 0), cache_rows - 1).to(tl.int64)
++                    pos_w = tl.minimum(tl.maximum(pos_w_raw, 0), cache_rows - 1).to(tl.int64)
++                    cache_h = cos_sin_ptr + pos_h * cos_sin_stride_token
++                    cache_w = cos_sin_ptr + pos_w * cos_sin_stride_token
++                    cos_h = tl.load(cache_h + rotary_offsets).to(tl.float32)
++                    sin_h = tl.load(cache_h + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++                    cos_w = tl.load(cache_w + rotary_offsets).to(tl.float32)
++                    sin_w = tl.load(cache_w + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++                    cos = tl.where(h_mask, cos_h, tl.where(w_mask, cos_w, cos_t))
++                    sin = tl.where(h_mask, sin_h, tl.where(w_mask, sin_w, sin_t))
++            else:
++                position = tl.load(positions_ptr + token_id * position_stride_token)
++                position = tl.minimum(tl.maximum(position, 0), cache_rows - 1).to(tl.int64)
++                cache_row = cos_sin_ptr + position * cos_sin_stride_token
++                cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
++                sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++        elif HAS_MROPE:
++            cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
++            cos_t = tl.load(cache_row + rotary_offsets).to(tl.float32)
++            cos_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets).to(tl.float32)
++            cos_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets).to(tl.float32)
++            sin_t = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++            sin_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++            sin_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++            cos = tl.where(h_mask, cos_h, tl.where(w_mask, cos_w, cos_t))
++            sin = tl.where(h_mask, sin_h, tl.where(w_mask, sin_w, sin_t))
++        else:
++            cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
++            cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
++            sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
++
++        # Reuse the BF16-rounded normalization in registers. Keep the product
++        # casts below: the decomposed BF16 RoPE rounds each product before adding.
++        first = extract_slice(normalized, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
++        second = extract_slice(
++            normalized, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
++        )
++        first_cos = (first * cos).to(tl.bfloat16)
++        second_sin = (second * sin).to(tl.bfloat16)
++        second_cos = (second * cos).to(tl.bfloat16)
++        first_sin = (first * sin).to(tl.bfloat16)
++        rotated_first = (first_cos - second_sin).to(tl.bfloat16)
++        rotated_second = (second_cos + first_sin).to(tl.bfloat16)
++
++        output_row = output_ptr + token_id * output_stride_token + head_safe * output_stride_head
++        output = insert_slice(
++            normalized, rotated_first, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
++        )
++        output = insert_slice(
++            output, rotated_second, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
++        )
++        tl.store(output_row + offsets, output, mask=mask)
+ 
+ 
+ def triton_qsa_rmsnorm_mrope(
+@@ -154,9 +200,13 @@ def triton_qsa_rmsnorm_mrope(
+     num_tokens, num_heads, head_dim = tensor.shape
+     if not num_tokens:
+         return output
+-    # Amortize the position/cache reads while keeping each program's UB small.
++    # Persistent AIV-sized grid hoists weight & mask setup across tokens and
++    # avoids launching per-token programs on long prefills.
+     block_heads = min(4, triton.next_power_of_2(num_heads))
+-    _qsa_rmsnorm_mrope_kernel[(num_tokens, triton.cdiv(num_heads, block_heads))](
++    num_h_tiles = triton.cdiv(num_heads, block_heads)
++    total_tasks = num_tokens * num_h_tiles
++    num_progs = min(get_vectorcore_num(), total_tasks)
++    _qsa_rmsnorm_mrope_kernel[(num_progs,)](
+         tensor,
+         weight,
+         cos_sin,
+@@ -182,6 +232,8 @@ def triton_qsa_rmsnorm_mrope(
+         position_stride_token=positions.stride(-1) if positions is not None else 0,
+         cache_rows=cos_sin.shape[0],
+         GATHER_CACHE=positions is not None,
++        num_tokens=num_tokens,
++        num_h_tiles=num_h_tiles,
+         num_warps=1,
+         num_stages=1,
+     )

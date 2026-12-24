@@ -1,0 +1,35 @@
+diff --git a/vllm_ascend/models/qwen4_exp/cache_config.py b/vllm_ascend/models/qwen4_exp/cache_config.py
+index fc5b72f93..67bd8bd70 100644
+--- a/vllm_ascend/models/qwen4_exp/cache_config.py
++++ b/vllm_ascend/models/qwen4_exp/cache_config.py
+@@ -1028,6 +1028,30 @@ def _merge_mamba_state_groups(
+         for name, member in layer_specs.items():
+             key = (member, group.is_eagle_group)
+             buckets.setdefault(key, []).append((index, name, member))
++    # Fold PLE short-conv state bucket into GDN bucket with identical per-request
++    # state-block lifetime so both share the same block table (6 -> 5 groups).
++    def _state_lifetime(member, is_eagle):
++        return (
++            member.block_size,
++            bool(is_eagle),
++            getattr(member, "mamba_cache_mode", None),
++            getattr(member, "num_speculative_blocks", 0),
++            getattr(member, "num_prefill_checkpoint_blocks", 0),
++            getattr(member, "prefill_checkpoint_alignment", None),
++        )
++
++    gdn_buckets: dict[tuple, list[tuple[int, str, MambaSpec]]] = {}
++    for key, members in list(buckets.items()):
++        if members and len(members[0][2].shapes) == 2:
++            gdn_buckets[_state_lifetime(members[0][2], key[1])] = members
++    for key, members in list(buckets.items()):
++        if not members or len(members[0][2].shapes) != 1:
++            continue
++        target_bucket = gdn_buckets.get(_state_lifetime(members[0][2], key[1]))
++        if target_bucket is None:
++            continue
++        target_bucket.extend(members)
++        del buckets[key]
+     replacements: dict[int, list[KVCacheGroupSpec]] = {}
+     drop: set[int] = set()
+     for members in buckets.values():

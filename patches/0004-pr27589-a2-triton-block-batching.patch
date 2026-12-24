@@ -1,0 +1,90 @@
+diff --git a/vllm_ascend/device/hardware_profile.py b/vllm_ascend/device/hardware_profile.py
+index b4af60e89769..a86afea487f8 100644
+--- a/vllm_ascend/device/hardware_profile.py
++++ b/vllm_ascend/device/hardware_profile.py
+@@ -374,6 +374,9 @@ class HardwareProfile:
+     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
+     # faster than the one-row kernel on this hardware family.
+     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
++    # Apply the ordinary Triton launch policy where the backend still groups
++    # programs automatically. Explicit numeric factors retain native dispatch.
++    disable_triton_auto_block_batching: bool = False
+ 
+     def supports(self, capability: HardwareCapability) -> bool:
+         """Return whether the exact documented ``capability`` contract is available."""
+@@ -456,6 +459,7 @@ def supports_weight_format(self, weight_format: WeightFormat) -> bool:
+     {
+         AscendDeviceType.A2: HardwareProfile(
+             _device_type=AscendDeviceType.A2,
++            disable_triton_auto_block_batching=True,
+             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
+             attention_backend_family=AttentionBackendFamily.STANDARD,
+             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
+diff --git a/vllm_ascend/patch/worker/__init__.py b/vllm_ascend/patch/worker/__init__.py
+index babbaed50a6e..2b02c60ba1e1 100644
+--- a/vllm_ascend/patch/worker/__init__.py
++++ b/vllm_ascend/patch/worker/__init__.py
+@@ -24,6 +24,7 @@
+ # through vllm_ascend/triton_kernel_overrides.py.
+ if HAS_TRITON:
+     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
++    import vllm_ascend.patch.worker.patch_triton_block_batching  # noqa: F401
+ 
+ # Apply before model construction on every device, including 310P.
+ 
+diff --git a/vllm_ascend/patch/worker/patch_triton_block_batching.py b/vllm_ascend/patch/worker/patch_triton_block_batching.py
+new file mode 100644
+index 000000000000..63f934fdfc22
+--- /dev/null
++++ b/vllm_ascend/patch/worker/patch_triton_block_batching.py
+@@ -0,0 +1,50 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Use the A3 automatic block batching policy in A2 workers.
++
++Adapted from https://github.com/triton-lang/triton-ascend/pull/3804.
++"""
++
++from vllm_ascend.device import get_current_hardware_profile
++
++
++def _install(batching):
++    # Older wheels have no block batching. Only patch the matching pair of
++    # hooks so the cached and uncached launch paths always agree.
++    hooks = ("_bind_small_grid_launch", "_prepare_launch", "_baseline_options")
++    if not all(callable(getattr(batching, name, None)) for name in hooks):
++        return
++
++    baseline_options = batching._baseline_options
++    prepare_launch = batching._prepare_launch
++
++    def bind(jit_tail, fallback, vector_cores):
++        # Triton binds this initial dispatcher for *all* grids, after handling
++        # dynamic reuse, argument name collisions and ordinary JIT cache reuse.
++        def launch(args, kwargs, grid, warmup, device, stream):
++            factor = kwargs.get("block_batching_factor", "auto")
++            if factor == "auto":
++                kwargs = baseline_options(kwargs)
++            elif factor != 1:
++                return fallback(args, kwargs, grid, warmup, device, stream)
++            return jit_tail(args, kwargs, grid, warmup, device, stream)
++
++        return launch
++
++    def prepare(fn, args, kwargs, grid, warmup, device, backend, binding=None):
++        # Unbound launches can also use block_batching_factor as kernel data.
++        if "block_batching_factor" not in fn.arg_names and kwargs.get("block_batching_factor", "auto") == "auto":
++            return baseline_options(kwargs), grid, None
++        return prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
++
++    batching._bind_small_grid_launch = bind
++    batching._prepare_launch = prepare
++
++
++if get_current_hardware_profile().disable_triton_auto_block_batching:
++    try:
++        from triton.backends.ascend import block_batching  # type: ignore[import-untyped]
++    except ImportError:
++        pass  # Legacy Triton builds have no automatic block batching.
++    else:
++        _install(block_batching)

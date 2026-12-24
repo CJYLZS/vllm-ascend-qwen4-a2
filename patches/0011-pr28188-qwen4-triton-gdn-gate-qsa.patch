@@ -1,0 +1,362 @@
+diff --git a/vllm_ascend/attention/gdn.py b/vllm_ascend/attention/gdn.py
+index fe1cd9b2c..6d6e07cec 100644
+--- a/vllm_ascend/attention/gdn.py
++++ b/vllm_ascend/attention/gdn.py
+@@ -1590,16 +1590,31 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
+     layer_name: str,
+     is_prefill: bool,
+ ) -> None:
+-    layer = get_forward_context().no_compile_layers[layer_name]
++    forward_context = get_forward_context()
++    layer = forward_context.no_compile_layers[layer_name]
+     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+-    mixed_qkv, z, b, a, _ = fused_gdn_prepare(
+-        mixed_qkvz,
+-        mixed_ba,
+-        qkv_width,
+-        layer.num_v_heads // layer.tp_size,
+-        layer.head_v_dim,
+-        core_attn_out=core_attn_out,
+-    )
++    attn_metadata = getattr(forward_context, "attn_metadata", None)
++    layer_meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
++    if layer_meta is not None:
++        # Scatter path writes final norm outputs directly into norm_scatter_out.
++        mixed_qkv, z, b, a, _ = fused_gdn_prepare(
++            mixed_qkvz,
++            mixed_ba,
++            qkv_width,
++            layer.num_v_heads // layer.tp_size,
++            layer.head_v_dim,
++            core_attn_out=core_attn_out,
++            zero_from_token=mixed_qkvz.shape[0],
++        )
++    else:
++        mixed_qkv, z, b, a, _ = fused_gdn_prepare(
++            mixed_qkvz,
++            mixed_ba,
++            qkv_width,
++            layer.num_v_heads // layer.tp_size,
++            layer.head_v_dim,
++            core_attn_out=core_attn_out,
++        )
+     layer._forward_core(
+         mixed_qkv,
+         b,
+@@ -1633,16 +1648,31 @@ def qwen_gdn_packed_attention_core_norm_with_output(
+     layer_name: str,
+     is_prefill: bool,
+ ) -> None:
+-    layer = get_forward_context().no_compile_layers[layer_name]
++    forward_context = get_forward_context()
++    layer = forward_context.no_compile_layers[layer_name]
+     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+-    mixed_qkv, z, b, a, _ = fused_gdn_prepare(
+-        mixed_qkvz,
+-        mixed_ba,
+-        qkv_width,
+-        layer.num_v_heads // layer.tp_size,
+-        layer.head_v_dim,
+-        core_attn_out=core_attn_out,
+-    )
++    attn_metadata = getattr(forward_context, "attn_metadata", None)
++    layer_meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
++    if layer_meta is not None and getattr(layer_meta, "num_actual_tokens", 0) > 0:
++        # Only zero graph-padding tail rows; live rows are overwritten by _forward_core.
++        mixed_qkv, z, b, a, _ = fused_gdn_prepare(
++            mixed_qkvz,
++            mixed_ba,
++            qkv_width,
++            layer.num_v_heads // layer.tp_size,
++            layer.head_v_dim,
++            core_attn_out=core_attn_out,
++            zero_from_token=layer_meta.num_actual_tokens,
++        )
++    else:
++        mixed_qkv, z, b, a, _ = fused_gdn_prepare(
++            mixed_qkvz,
++            mixed_ba,
++            qkv_width,
++            layer.num_v_heads // layer.tp_size,
++            layer.head_v_dim,
++            core_attn_out=core_attn_out,
++        )
+     layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+ 
+ 
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/fused_gdn_prepare.py b/vllm_ascend/ops/triton/qwen4_exp/fused_gdn_prepare.py
+index 01f6a5a4c..9d9f1bd66 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/fused_gdn_prepare.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/fused_gdn_prepare.py
+@@ -12,7 +12,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareWarmupDescrip
+ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+ 
+ 
+-@triton.jit(do_not_specialize=["tokens", "total_tasks"])
++@triton.jit(do_not_specialize=["tokens", "total_tasks", "zero_from_token"])
+ def fused_gdn_projection_prepare_kernel(
+     mixed_qkv,
+     b,
+@@ -30,6 +30,7 @@ def fused_gdn_projection_prepare_kernel(
+     FEATURE_BLOCKS: tl.constexpr,
+     BLOCK_TOKENS: tl.constexpr,
+     BLOCK_FEATURES: tl.constexpr,
++    zero_from_token=0,
+ ):
+     """Copy and initialize packed GDN projections with balanced per-core work."""
+     program = tl.program_id(0)
+@@ -41,20 +42,25 @@ def fused_gdn_projection_prepare_kernel(
+     token_offsets = tl.arange(0, BLOCK_TOKENS)
+     columns = tl.arange(0, BLOCK_FEATURES)
+     heads = tl.arange(0, triton.next_power_of_2(BA_WIDTH))
++    CORE_BLOCKS: tl.constexpr = (CORE_WIDTH + BLOCK_FEATURES - 1) // BLOCK_FEATURES
+ 
+     for task in tl.range(first_task, last_task):
+-        token = (task // FEATURE_BLOCKS).to(tl.int64) * BLOCK_TOKENS + token_offsets
++        token_base = (task // FEATURE_BLOCKS) * BLOCK_TOKENS
++        token = token_base.to(tl.int64) + token_offsets
+         block = task % FEATURE_BLOCKS
+         offsets = block * BLOCK_FEATURES + columns
+         valid = token[:, None] < tokens
+         qkv_mask = valid & (offsets[None, :] < QKV_WIDTH)
+         values = tl.load(mixed_qkvz + token[:, None] * QKVZ_ROW_STRIDE + offsets[None, :], mask=qkv_mask, other=0)
+         tl.store(mixed_qkv + token[:, None] * QKV_WIDTH + offsets[None, :], values, mask=qkv_mask)
+-        tl.store(
+-            core_attn_out + token[:, None] * CORE_WIDTH + offsets[None, :],
+-            0.0,
+-            mask=valid & (offsets[None, :] < CORE_WIDTH),
+-        )
++        if block < CORE_BLOCKS:
++            if token_base + BLOCK_TOKENS > zero_from_token:
++                zero_mask = valid & (token[:, None] >= zero_from_token) & (offsets[None, :] < CORE_WIDTH)
++                tl.store(
++                    core_attn_out + token[:, None] * CORE_WIDTH + offsets[None, :],
++                    0.0,
++                    mask=zero_mask,
++                )
+ 
+         if block == 0:
+             ba_mask = valid & (heads[None, :] < BA_WIDTH)
+@@ -96,11 +102,12 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
+             ba=TritonWarmupTensor(key.ba_dtype, shape=(tokens, 2 * key.heads)),
+         )
+ 
+-    def __call__(self, qkv, b, a, core, packed, ba) -> None:
++    def __call__(self, qkv, b, a, core, packed, ba, *, zero_from_token: int = 0) -> None:
+         tokens, width = qkv.shape
+         _, heads, dim = core.shape
+         core_width = heads * dim
+-        block_tokens, block_features = 8, 1024
++        block_tokens = 8
++        block_features = 2048 if width >= 2048 and width % 2048 == 0 else 1024
+         feature_blocks = triton.cdiv(max(width, core_width), block_features)
+         total_tasks = triton.cdiv(tokens, block_tokens) * feature_blocks
+         init_device_properties_triton()
+@@ -118,9 +125,9 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
+             block_features,
+         )
+         if self._warming:
+-            self.kernel.warmup(qkv, b, a, core, packed, ba, *args, grid=grid)
++            self.kernel.warmup(qkv, b, a, core, packed, ba, *args, zero_from_token=0, grid=grid)
+         else:
+-            self.kernel[grid](qkv, b, a, core, packed, ba, *args)
++            self.kernel[grid](qkv, b, a, core, packed, ba, *args, zero_from_token=zero_from_token)
+ 
+ 
+ _PACKED_GDN_PREPARE_KERNEL = PackedGdnPrepareKernel()
+@@ -137,6 +144,8 @@ def fused_gdn_prepare(
+     num_v_heads: int,
+     head_v_dim: int,
+     core_attn_out: torch.Tensor | None = None,
++    *,
++    zero_from_token: int = 0,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Split packed QKVZ/BA projections and zero the padded GDN output.
+ 
+@@ -186,7 +195,15 @@ def fused_gdn_prepare(
+         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
+ 
+     if num_tokens > 0:
+-        _PACKED_GDN_PREPARE_KERNEL(mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba)
++        _PACKED_GDN_PREPARE_KERNEL(
++            mixed_qkv,
++            b,
++            a,
++            core_attn_out,
++            mixed_qkvz,
++            mixed_ba,
++            zero_from_token=max(0, min(int(zero_from_token), num_tokens)),
++        )
+ 
+     z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
+     return mixed_qkv, z, b, a, core_attn_out
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py b/vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py
+index 6fe531455..d8dac1b52 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py
+@@ -4,12 +4,14 @@
+ import torch
+ from vllm.triton_utils import tl, triton
+ 
++from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num  # noqa: F401
++
+ # One bounded vector geometry for the strided expert outputs. Eight
+ # rows preserve vector gate rounding and avoid the old small/large-batch split;
+-# 512 features cap each program at 4096 elements. These are tiling choices,
+-# not restrictions on supported rows or hidden widths.
++# persistent cores loop over row blocks while reusing the per-row sigmoid gate
++# across all feature chunks.
+ _GATE_ADD_ROWS_PER_TILE = 8
+-_GATE_ADD_FEATURES_PER_TILE = 512
++_GATE_ADD_FEATURES_PER_TILE = 2048
+ 
+ 
+ def shared_expert_gate_add(
+@@ -36,7 +38,17 @@ def shared_expert_gate_add(
+     # enable_fp_fusion=False; the row kernel preserves both casts.
+     block_m = _GATE_ADD_ROWS_PER_TILE
+     block_n = min(_GATE_ADD_FEATURES_PER_TILE, triton.next_power_of_2(width))
+-    _shared_expert_gate_add_kernel[(triton.cdiv(rows, block_m), triton.cdiv(width, block_n))](
++    row_blocks = triton.cdiv(rows, block_m)
++    vcn_fn = globals().get("get_vectorcore_num")
++    if callable(vcn_fn):
++        try:
++            vcn = vcn_fn()
++        except AssertionError:
++            vcn = 64
++        num_progs = min(vcn, row_blocks)
++    else:
++        num_progs = row_blocks
++    _shared_expert_gate_add_kernel[(num_progs,)](
+         shared,
+         gate,
+         routed,
+@@ -75,20 +87,37 @@ def _shared_expert_gate_add_kernel(
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+ ):
+-    row = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+-    col = (tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+-    mask = (row[:, None] < rows) & (col[None, :] < WIDTH)
+-    s = tl.load(shared_ptr + row[:, None] * SHARED_STRIDE + col[None, :] * SHARED_COL_STRIDE, mask, 0).to(tl.float32)
+-    routed_row = row + routed_row_offset
+-    r = tl.load(
+-        routed_ptr + routed_row[:, None] * ROUTED_STRIDE + col[None, :] * ROUTED_COL_STRIDE,
+-        mask & (routed_row[:, None] < routed_rows),
+-        0,
+-    ).to(tl.float32)
+-    g = tl.load(gate_ptr + row * GATE_STRIDE, row < rows, 0).to(tl.float32)
+-    scale = tl.sigmoid(g).to(gate_ptr.dtype.element_ty).to(tl.float32)
+-    gated = (s * scale[:, None]).to(shared_ptr.dtype.element_ty).to(tl.float32)
+-    tl.store(output_ptr + row[:, None] * WIDTH + col[None, :], gated + r, mask)
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    row_blocks = (rows + BLOCK_M - 1) // BLOCK_M
++    col_blocks: tl.constexpr = (WIDTH + BLOCK_N - 1) // BLOCK_N
++    per = row_blocks // num_progs
++    rem = row_blocks % num_progs
++    start_rb = pid * per + tl.minimum(pid, rem)
++    end_rb = start_rb + per + (pid < rem)
++    rm = tl.arange(0, BLOCK_M).to(tl.int64)
++    cn = tl.arange(0, BLOCK_N).to(tl.int64)
++    for rb in tl.range(start_rb, end_rb):
++        row = rb.to(tl.int64) * BLOCK_M + rm
++        row_mask = row < rows
++        g = tl.load(gate_ptr + row * GATE_STRIDE, row_mask, 0).to(tl.float32)
++        scale = tl.sigmoid(g).to(gate_ptr.dtype.element_ty).to(tl.float32)
++        routed_row = row + routed_row_offset
++        r_valid = row_mask & (routed_row < routed_rows)
++        for cb in tl.static_range(col_blocks):
++            col = cb * BLOCK_N + cn
++            cm = col < WIDTH
++            mask = row_mask[:, None] & cm[None, :]
++            s = tl.load(shared_ptr + row[:, None] * SHARED_STRIDE + col[None, :] * SHARED_COL_STRIDE, mask, 0).to(
++                tl.float32
++            )
++            r = tl.load(
++                routed_ptr + routed_row[:, None] * ROUTED_STRIDE + col[None, :] * ROUTED_COL_STRIDE,
++                r_valid[:, None] & cm[None, :],
++                0,
++            ).to(tl.float32)
++            gated = (s * scale[:, None]).to(shared_ptr.dtype.element_ty).to(tl.float32)
++            tl.store(output_ptr + row[:, None] * WIDTH + col[None, :], gated + r, mask)
+ 
+ 
+ def _validate_inputs(
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/qsa.py b/vllm_ascend/ops/triton/qwen4_exp/qsa.py
+index 9ffd52a1e..1c991ab21 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/qsa.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/qsa.py
+@@ -20,6 +20,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+     MXFP8_HEAD_DIM,
+     resolve_qsa_kv_layout,
+ )
++from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+ 
+ _FUSED_INDEX_HEAD_DIM = 128
+ _PACKED_KEY_WORDS = _FUSED_INDEX_HEAD_DIM // 2  # Two BF16 key values per INT32 word.
+@@ -421,29 +422,29 @@ def _store_qsa_rows_kernel(
+     BLOCK_D: tl.constexpr,
+     USE_SOURCE_ROW_MAP: tl.constexpr,
+ ) -> None:
+-    row = tl.program_id(0)
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    per = num_rows // num_progs
++    rem = num_rows % num_progs
++    start_row = pid * per + tl.minimum(pid, rem)
++    end_row = start_row + per + (pid < rem)
+     dims = tl.arange(0, BLOCK_D)
+-    slot = tl.load(slots_ptr + row)
+-    source_row = row
+-    if USE_SOURCE_ROW_MAP:
+-        source_row = tl.load(source_row_map_ptr + row, mask=row < num_rows, other=0)
+-    source_valid = (source_row >= 0) & (source_row < num_source_rows)
+-    safe_source_row = tl.minimum(tl.maximum(source_row, 0), num_source_rows - 1).to(tl.int64)
++    dim_mask = dims < WIDTH
+     cache_capacity = num_blocks * PAGE_SIZE
+-    valid = (row < num_rows) & source_valid & (slot >= 0) & (slot < cache_capacity)
+-    mask = valid & (dims < WIDTH)
+-    # Triton-Ascend can validate addresses before applying the store mask.
+-    # Keep every lane in bounds even when graph padding supplies an invalid
+-    # positive slot. Cast before multiplying by a potentially large stride so
+-    # the physical cache offset cannot overflow int32 either.
+-    safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
+-    block = safe_slot // PAGE_SIZE
+-    token = safe_slot % PAGE_SIZE
+-    base_cache = block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim
+-    base_row = safe_source_row * stride_rows_row + dims * stride_rows_dim
+-    for h in tl.static_range(NUM_HEADS):
+-        values = tl.load(rows_ptr + base_row + h * stride_rows_head, mask=mask, other=0)
+-        tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
++    for row in tl.range(start_row, end_row):
++        slot = tl.load(slots_ptr + row)
++        source_row = row
++        if USE_SOURCE_ROW_MAP:
++            source_row = tl.load(source_row_map_ptr + row, mask=True, other=0)
++        if (source_row >= 0) & (source_row < num_source_rows) & (slot >= 0) & (slot < cache_capacity):
++            safe_slot = slot.to(tl.int64)
++            block = safe_slot // PAGE_SIZE
++            token = safe_slot % PAGE_SIZE
++            base_cache = block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim
++            base_row = source_row.to(tl.int64) * stride_rows_row + dims * stride_rows_dim
++            for h in tl.static_range(NUM_HEADS):
++                values = tl.load(rows_ptr + base_row + h * stride_rows_head, mask=dim_mask, other=0)
++                tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=dim_mask)
+ 
+ 
+ @triton.jit(do_not_specialize=("stride_compressed_slots",))
+@@ -979,7 +980,12 @@ def qsa_store_cache_rows(
+     if not num_updates:
+         return
+     source_row_map_arg = slot_mapping if source_row_map is None else source_row_map
+-    _store_qsa_rows_kernel[(num_updates,)](
++    try:
++        vcn = get_vectorcore_num()
++    except AssertionError:
++        vcn = 64
++    grid_rows = min(vcn, num_updates)
++    _store_qsa_rows_kernel[(grid_rows,)](
+         cache,
+         slot_mapping,
+         rows,

@@ -1,0 +1,60 @@
+diff --git a/vllm_ascend/ops/fused_moe/token_dispatcher.py b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+index 4fcf4fec1..cd245215c 100644
+--- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
++++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+@@ -20,6 +20,7 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++import os
+ from abc import ABC, abstractmethod
+ from typing import Generic
+ 
+@@ -374,6 +375,10 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
+         self.num_experts_local = (
+             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
+         )
++        # Skip redundant torch.abs(expanded_row_idx) in token_combine when every
++        # routed pair is inside active_expert_range (no -1 sentinels).
++        self._unpermute_no_abs_env = os.environ.get("VLLM_ASCEND_MOE_UNPERMUTE_NO_ABS", "1") != "0"
++        self._unpermute_no_abs_safe = False
+ 
+     def token_dispatch(
+         self,
+@@ -442,6 +447,12 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
+             first_expert_idx = 0
+             last_expert_idx = self.num_experts_local
+             global_num_experts = self.num_experts_local
++        self._unpermute_no_abs_safe = (
++            expert_map is None
++            and global_redundant_expert_num == 0
++            and first_expert_idx == 0
++            and last_expert_idx >= global_num_experts
++        )
+         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+             hidden_states,
+             topk_ids,
+@@ -470,11 +481,18 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
+         )
+ 
+     def token_combine(self, hidden_states, combine_metadata, bias=None):
+-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+-            permuted_tokens=hidden_states,
+-            sorted_indices=combine_metadata.expanded_row_idx,
+-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+-        )
++        if self._unpermute_no_abs_env and getattr(self, "_unpermute_no_abs_safe", False):
++            final_hidden_states = torch_npu.npu_moe_token_unpermute(
++                permuted_tokens=hidden_states,
++                sorted_indices=combine_metadata.expanded_row_idx,
++                probs=combine_metadata.topk_weights.to(hidden_states.dtype),
++            )
++        else:
++            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
++                permuted_tokens=hidden_states,
++                sorted_indices=combine_metadata.expanded_row_idx,
++                probs=combine_metadata.topk_weights.to(hidden_states.dtype),
++            )
+         if len(combine_metadata.restore_shape) == 3:
+             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
+ 

@@ -1,0 +1,115 @@
+diff --git a/vllm_ascend/ops/fused_moe/moe_mlp.py b/vllm_ascend/ops/fused_moe/moe_mlp.py
+index a83746f86..e99e86956 100644
+--- a/vllm_ascend/ops/fused_moe/moe_mlp.py
++++ b/vllm_ascend/ops/fused_moe/moe_mlp.py
+@@ -1,3 +1,4 @@
++import os
+ # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+ # Copyright 2023 The vLLM team.
+ #
+@@ -22,26 +23,40 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.device.device_op import DeviceOperator
+ from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
++from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+ 
++_MULTISTREAM_MAX_TOKENS = int(os.environ.get("VLLM_ASCEND_MULTISTREAM_MAX_TOKENS", "512"))
+ 
+-def maybe_record_event() -> torch.npu.Event | None:
+-    """Record an NPU event on the current stream for the shared-expert overlap.
+-
+-    Host-side record_event is expensive, and the events are consumed only by
+-    the shared-expert side stream, which exists solely when multistream overlap
+-    is enabled (the wait sites in shared_experts.py gate on the same flag);
+-    skip the record only when the initialized config proves the overlap is off.
+-    An uninitialized config cannot prove that, so it keeps the legacy
+-    always-record behavior instead of changing what the caller sees.
++
++def is_shared_expert_multistream_active() -> bool:
++    """Return True when shared-expert multistream overlap should run for this step.
++
++    When VLLM_ASCEND_MULTISTREAM_MAX_TOKENS > 0 (default 512), limit multistream
++    overlap to small-batch/decode steps (num_tokens <= max_tokens) so eager
++    prefill chunks avoid per-layer host record_event overhead and AICore/L2
++    contention while keeping warmup and ACLGraph capture consistent.
+     """
+     try:
+         overlap = get_ascend_config().multistream_overlap_shared_expert
+     except RuntimeError:
+-        # Ascend config not initialized yet (e.g. unit-test or early-tracing
+-        # contexts): fall back to the unconditional record.
+-        return torch.npu.current_stream().record_event()
+-    if overlap:
++        return True
++    if not overlap:
++        return False
++    if _MULTISTREAM_MAX_TOKENS > 0 and is_forward_context_available():
++        fc = get_forward_context()
++        num_tokens = getattr(fc, "num_tokens", None)
++        if num_tokens is None:
++            bd = getattr(fc, "batch_descriptor", None)
++            num_tokens = getattr(bd, "num_tokens", None) if bd is not None else None
++        if num_tokens is not None and num_tokens > _MULTISTREAM_MAX_TOKENS:
++            return False
++    return True
++
++
++def maybe_record_event() -> torch.npu.Event | None:
++    """Record an NPU event on the current stream if shared-expert multistream overlap is active."""
++    if is_shared_expert_multistream_active():
+         return torch.npu.current_stream().record_event()
+     return None
+ 
+diff --git a/vllm_ascend/ops/fused_moe/shared_experts.py b/vllm_ascend/ops/fused_moe/shared_experts.py
+index 97aa5df12..e120bce2f 100644
+--- a/vllm_ascend/ops/fused_moe/shared_experts.py
++++ b/vllm_ascend/ops/fused_moe/shared_experts.py
+@@ -41,6 +41,7 @@ from vllm_ascend.lora.fused_moe import has_lora
+ from vllm_ascend.ops.activation import AscendSiluAndMul
+ from vllm_ascend.ops.fused_moe import moe_utils
+ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
++from vllm_ascend.ops.fused_moe.moe_mlp import is_shared_expert_multistream_active
+ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
+     PreparedSharedExpertInput,
+     RoutedMoEMilestones,
+@@ -198,7 +199,7 @@ class AscendSharedExperts:
+         self.quant_type = quant_type
+         self.lora_context = None
+         ascend_config = get_ascend_config()
+-        self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
++        self._multistream_overlap_cfg = ascend_config.multistream_overlap_shared_expert
+         self.weights_replicated = ascend_config.enable_shared_expert_dp
+         self.finegrained_tp_group = None
+         if shared_expert_tp_enable():
+@@ -228,7 +229,7 @@ class AscendSharedExperts:
+         # shared linears are rebuilt; see MegamoeSharedExpertFusion.
+         self._megamoe_shared_fusion = MegamoeSharedExpertFusion()
+ 
+-        if self.multistream_overlap:
++        if self._multistream_overlap_cfg:
+             # Wrap the quant_method's process_weights_after_loading to validate that
+             # splitting shared expert computation (gate_up projection, activation,
+             # then down projection) yields identical results to integrated
+@@ -734,7 +735,7 @@ class AscendSharedExperts:
+ 
+     def _release_megamoe_redundant_shared_linear_weights(self) -> None:
+         """Release standalone A5 shared linear weights once fused into MegaMoe."""
+-        if self._megamoe_shared_weights_disposed or self.multistream_overlap:
++        if self._megamoe_shared_weights_disposed or self._multistream_overlap_cfg:
+             return
+         vllm_config = get_current_vllm_config()
+         if (
+@@ -871,6 +872,12 @@ class AscendSharedExperts:
+             shared_out = F.sigmoid(gate_out) * shared_out
+         return shared_out
+ 
++    @property
++    def multistream_overlap(self) -> bool:
++        if not self._multistream_overlap_cfg:
++            return False
++        return is_shared_expert_multistream_active()
++
+     def parallel_mode(self) -> SharedExpertParallelMode:
+         """Resolve the effective activation/weight layout for this forward."""
+         if getattr(self, "finegrained_tp_group", None) is not None:
