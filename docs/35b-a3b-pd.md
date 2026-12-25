@@ -131,12 +131,15 @@ bash start-pd.sh up
 | | `P_PORT_BASE` / `D_PORT_BASE` | `8101` / `8201` | P / D 节点 API 端口起始值（按索引递增） |
 | | `P_KV_PORT_BASE` / `D_KV_PORT_BASE` | `20101` / `20201` | MooncakeConnectorV2 握手端口起始值 |
 | | `NAME_PREFIX` / `READY_TIMEOUT` | `qwen4-35b-a3b` / `600` | 容器名前缀与集群就绪等待超时（秒） |
-| **Prefill 角色** | `P_MAX_BATCHED_TOKENS` | `8192` | P 节点单步最大批处理 token 数（吞吐优先） |
+| **Prefill 角色** | `P_MAX_BATCHED_TOKENS` | `16384` | P 节点单步最大批处理 token 数（大 chunk 减少切分开销） |
 | | `P_CUDAGRAPH_MODE` / `P_STATIC_KERNEL` | `NONE` / `0` | P 节点免图捕获、免静态核编译（`0.0 GiB` 图显存） |
+| | `P_MULTISTREAM_SHARED_EXPERT` | `false` | P 节点关闭共享专家多流（Prefill 阶段无实际并行，消除同步事件） |
 | | `P_GPU_UTIL` / `P_BLOCKS_OVERRIDE` | `0.94` / `1109` | P 节点 HBM 利用率与块数配置 |
 | **Decode 角色** | `D_MAX_BATCHED_TOKENS` | `4096` | D 节点单步最大批处理 token 数 |
 | | `D_CUDAGRAPH_MODE` / `D_STATIC_KERNEL` | `FULL_DECODE_ONLY` / `1` | D 节点默认启用 `SK=1` 秒级复用单卡静态核快照 |
+| | `D_MULTISTREAM_SHARED_EXPERT` | `true` | D 节点开启共享专家多流并行 |
 | | `D_GPU_UTIL` / `D_BLOCKS_OVERRIDE` | `0.94` / `1109` | D 节点锁 `1109` blocks 确保精确命中 `0001` 快照 |
+| **跨卡传输** | `HCCL_INTRA_ROCE_ENABLE` | `1` | 默认启用机内 RoCE（20.6 GB/s vs HCCS 16.1 GB/s，降低 P→D 传输延迟） |
 | **双侧亲和 Proxy** | `PROXY_PREFILL_AFFINITY` / `PROXY_DECODE_AFFINITY` | `1` / `1` | 启用 `0013`（`#27287`）P+D 双侧前缀亲和，削减跨卡 RDMA |
 | | `PROXY_AFFINITY_STRATEGY` | `balanced` | 均衡 LRU 放置策略（防长尾偏斜） |
 | | `PROXY_DECODE_MAX_SLACK` | `4` | 热点租户 Decode 非对称过载溢出阈值（`none` 关闭） |
