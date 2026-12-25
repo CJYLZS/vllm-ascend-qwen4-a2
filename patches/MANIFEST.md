@@ -16,3 +16,4 @@
 | `0010` | `0010-decode-only-multistream-shared-expert.patch` | 基于 `forward_context.num_tokens <= 512` 的 Shared Expert 多流门控：Decode 享并行重叠收益，Eager Prefill 自动关闭避免同步与 AICore 争用 | 自研（本仓库原创，定位并修复多流导致短 Prefill 回退问题） |
 | `0011` | `0011-pr28188-qwen4-triton-gdn-gate-qsa.patch` | Qwen4 Triton GDN / Shared Expert Gate-Add / QSA 核函数优化 | 上游 [vllm-ascend PR #28188](https://github.com/vllm-project/vllm-ascend/pull/28188) |
 | `0012` | `0012-pr26924-qsa-rope-cache-gather.patch` | QSA RoPE 缓存行融合 Gather Triton 核函数 | 上游 [vllm-ascend PR #26924](https://github.com/vllm-project/vllm-ascend/pull/26924) |
+| `0013` | `0013-pr27287-pd-proxy-decode-affinity-balanced-lru.patch` | PD Proxy 支持 Decode 侧前缀亲和、无偏斜均衡 LRU 放置与非对称过载溢出保护 | 上游 [vllm-ascend PR #27287](https://github.com/vllm-project/vllm-ascend/pull/27287) |
