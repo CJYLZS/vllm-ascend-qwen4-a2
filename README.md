@@ -2,9 +2,9 @@
 
 在 **Ascend 910B3（A2，64 GiB HBM）** 上部署与优化 **Qwen4 系列模型**的独立补丁、启动脚本与基准测试仓库（Apache-2.0）。
 
-- **实测权重来源**：[Eco-Tech/Qwen4-35B-A3B-w4a8](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8)（约 46 GiB，基于 [Qwen/Qwen4-35B-A3B](https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B) 由 [msModelSlim 26.1.0](https://gitcode.com/Ascend/msmodelslim) 量化，Apache-2.0；本仓库不包含权重文件）
+- **实测权重来源**：[Eco-Tech/Qwen4-35B-A3B-w4a8c8](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8)（约 44 GiB，基于 [Qwen/Qwen4-35B-A3B](https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B) 由 [msModelSlim 26.1.0](https://gitcode.com/Ascend/msmodelslim) 量化，原生开启 `INT8_C8` 量化 KV Cache 与 `W8A8_DYNAMIC` 线性层，Apache-2.0；本仓库不包含权重文件）
 - **基座镜像**：`quay.nju.edu.cn/ascend/vllm-ascend:v0.35.0rc1`（`vllm-ascend@4ec488863` / `vllm@4cc0dd4` / CANN `9.3.0.P253` / Python `3.12.13`）
-- **侵入范围**：仅维护 14 个 `vllm-ascend` 补丁（`0001–0014`），**`vllm` 零侵入**；通过 `models/<variant>.conf` 与 `docs/` 模块化扩展后续 Qwen4 规格与部署拓扑。
+- **侵入范围**：仅维护 15 个 `vllm-ascend` 补丁（`0001–0015`），**`vllm` 零侵入**；通过 `models/<variant>.conf` 与 `docs/` 模块化扩展后续 Qwen4 规格与部署拓扑。
 
 ---
 
@@ -12,8 +12,8 @@
 
 | 模型 | 部署模式 | 启动脚本 / 配置 | 核心实测亮点（`512K`, `MTP=2`, 静态核优化） | 详细文档与实测 |
 |---|---|---|---|---|
-| `Qwen4-35B-A3B-w4a8` | **单卡 `TP=1` 混跑** | `start-server.sh` + `models/35b-a3b.conf` | `8K/256K` 单流 ITL **`17.64 / 18.37 ms`**；`c=32` 聚合 **`1,344–2,037 tok/s`**；可选 Host RAM KV 池 **`93K` 召回 `18.4×` 加速**；精度无损 | [docs/35b-a3b-tp1.md](docs/35b-a3b-tp1.md) |
-| `Qwen4-35B-A3B-w4a8` | **单机 PD 分离（任意 `xP+yD`）** | `start-pd.sh` + `bench/pd_vs_colocated_bench.py` | **`5P3D`**：冷 Prefill **`55.1K tok/s`**；**`2P6D`**：`c=192` 聚合 **`8.6K–12.9K tok/s`**；可选跨 P Host RAM KV 池 **`93K` `13.6×` 加速**（`15/15` 无损） | [docs/35b-a3b-pd.md](docs/35b-a3b-pd.md) |
+| `Qwen4-35B-A3B-w4a8c8` | **单卡 `TP=1` 混跑** | `start-server.sh` + `models/35b-a3b.conf` | 单卡 KV 容量 **`2.54M tokens`（`4.84× @ 512K`）**；冷 Prefill **`12.0K tok/s`**（`30K c=4`）；`8K/256K` 单流 ITL **`18.27 / 18.82 ms`**（纯 Decode `c=32` **`45.89 ms`**）；`Multi-Needle 15/15` | [docs/35b-a3b-tp1.md](docs/35b-a3b-tp1.md) |
+| `Qwen4-35B-A3B-w4a8c8` | **单机 PD 分离（任意 `xP+yD`）** | `start-pd.sh` + `bench/pd_vs_colocated_bench.py` | **`5P3D`**：冷 Prefill **`58.7K tok/s`**（`121K` **`51.6K tok/s`**）；**`2P6D`**：`c=96/192` ITL **`31.73 / 36.40 ms`**、`128K c=1` **`17.88 ms`**；128K 跨卡传输 **`96 ms`（`1.57 GB`）** | [docs/35b-a3b-pd.md](docs/35b-a3b-pd.md) |
 | Qwen4 其他尺寸规格 | 按需扩展 | `models/<variant>.conf` | 规划中 | — |
 
 ---
@@ -23,12 +23,12 @@
 ### 0. 下载量化权重
 
 ```bash
-modelscope download --model Eco-Tech/Qwen4-35B-A3B-w4a8 --local_dir /path/to/Qwen4-35B-A3B-w4a8
+modelscope download --model Eco-Tech/Qwen4-35B-A3B-w4a8c8 --local_dir /path/to/Qwen4-35B-A3B-w4a8c8
 ```
 
 ### 1. 准备带补丁的 `vllm-ascend` 源码树
 
-从基座镜像导出源码并按 `series.conf` 依次应用 `patches/0001–0014`：
+从基座镜像导出源码并按 `series.conf` 依次应用 `patches/0001–0015`：
 
 ```bash
 # 从镜像提取 vllm-ascend 源码到 ./tree-v0350/vllm-ascend
@@ -37,7 +37,7 @@ docker run --rm --entrypoint bash -v "$(pwd)/tree-v0350:/out" \
   quay.nju.edu.cn/ascend/vllm-ascend:v0.35.0rc1 \
   -c "cp -a /vllm-workspace/vllm-ascend /out/vllm-ascend"
 
-# 按顺序打入 14 个补丁
+# 按顺序打入 15 个补丁
 cd ./tree-v0350/vllm-ascend
 while read -r p; do
   [[ -z "$p" || "$p" == \#* ]] && continue
@@ -72,6 +72,7 @@ done < ../../series.conf
 | `0012` | QSA RoPE 缓存行融合 Gather Triton 核 | 上游 [vllm-ascend#26924](https://github.com/vllm-project/vllm-ascend/pull/26924) |
 | `0013` | PD Proxy 支持 Decode 侧前缀亲和、无偏斜均衡 LRU 与非对称过载溢出保护 | 上游 [vllm-ascend#27287](https://github.com/vllm-project/vllm-ascend/pull/27287) |
 | `0014` | 主模型 `lm_head` 转 `FRACTAL_NZ` + MTP 隐状态快速缓冲 + Triton 融合 GBSA 元数据准备 | 上游 [vllm-ascend#27039](https://github.com/vllm-project/vllm-ascend/pull/27039) + [#27040](https://github.com/vllm-project/vllm-ascend/pull/27040)（本仓库适配 `v0.35.0rc1`） |
+| `0015` | 放开单卡/混部模式下 `INT8_C8` 量化 KV 的 Union BF16 Prefill 门控，消除长文与并发 Prefill 回退 | 自研原创 |
 
 ---
 

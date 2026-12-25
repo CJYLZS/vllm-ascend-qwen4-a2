@@ -4,11 +4,11 @@
 #
 # 典型用法（8 卡 Ascend 910B3）：
 #   # 5P3D（重 Prefill / 长上下文 Agent）
-#   MODEL=/path/to/Qwen4-35B-A3B-w4a8 P_DEVS=0,1,2,3,4 D_DEVS=5,6,7 bash start-pd.sh up
+#   MODEL=/path/to/Qwen4-35B-A3B-w4a8c8 P_DEVS=0,1,2,3,4 D_DEVS=5,6,7 bash start-pd.sh up
 #   # 2P6D（重 Decode / 深度思考高并发输出）
-#   MODEL=/path/to/Qwen4-35B-A3B-w4a8 P_DEVS=0,1 D_DEVS=2,3,4,5,6,7 bash start-pd.sh up
+#   MODEL=/path/to/Qwen4-35B-A3B-w4a8c8 P_DEVS=0,1 D_DEVS=2,3,4,5,6,7 bash start-pd.sh up
 #   # 2P2D（4 卡均衡）
-#   MODEL=/path/to/Qwen4-35B-A3B-w4a8 P_DEVS=0,1 D_DEVS=2,3 bash start-pd.sh up
+#   MODEL=/path/to/Qwen4-35B-A3B-w4a8c8 P_DEVS=0,1 D_DEVS=2,3 bash start-pd.sh up
 #   # 查看状态 / 停止集群
 #   P_DEVS=0,1,2,3,4 D_DEVS=5,6,7 bash start-pd.sh status
 #   P_DEVS=0,1,2,3,4 D_DEVS=5,6,7 bash start-pd.sh stop
@@ -35,14 +35,14 @@ P_CUDAGRAPH_MODE="${P_CUDAGRAPH_MODE:-NONE}"
 P_STATIC_KERNEL="${P_STATIC_KERNEL:-0}"
 P_MULTISTREAM_SHARED_EXPERT="${P_MULTISTREAM_SHARED_EXPERT:-false}"
 P_GPU_UTIL="${P_GPU_UTIL:-0.94}"
-P_BLOCKS_OVERRIDE="${P_BLOCKS_OVERRIDE:-1109}"
+P_BLOCKS_OVERRIDE="${P_BLOCKS_OVERRIDE:-1230}"
 
-D_MAX_BATCHED_TOKENS="${D_MAX_BATCHED_TOKENS:-4096}"
+D_MAX_BATCHED_TOKENS="${D_MAX_BATCHED_TOKENS:-8704}"
 D_CUDAGRAPH_MODE="${D_CUDAGRAPH_MODE:-FULL_DECODE_ONLY}"
 D_STATIC_KERNEL="${D_STATIC_KERNEL:-1}"
 D_MULTISTREAM_SHARED_EXPERT="${D_MULTISTREAM_SHARED_EXPERT:-true}"
 D_GPU_UTIL="${D_GPU_UTIL:-0.94}"
-D_BLOCKS_OVERRIDE="${D_BLOCKS_OVERRIDE:-1109}"
+D_BLOCKS_OVERRIDE="${D_BLOCKS_OVERRIDE:-1230}"
 
 # PR #27287 Dual-side Prefix Affinity + Balanced LRU + Bounded-Load Overflow
 PROXY_PREFILL_AFFINITY="${PROXY_PREFILL_AFFINITY:-1}"
@@ -111,10 +111,10 @@ status_cluster() {
 }
 
 up_cluster() {
-  : "${MODEL:?请设置 MODEL=/path/to/Qwen4-35B-A3B-w4a8}"
+  : "${MODEL:?请设置 MODEL=/path/to/Qwen4-35B-A3B-w4a8c8}"
   echo "[pd] launching ${#P_ARR[@]}P${#D_ARR[@]}D (P_DEVS=${P_DEVS}, D_DEVS=${D_DEVS}, D_SK=${D_STATIC_KERNEL}, kv_pool=${ENABLE_KV_POOL}, proxy=:${PROXY_PORT})"
 
-  local mc_cfg_path="" intra_roce="${HCCL_INTRA_ROCE_ENABLE:-1}"
+  local mc_cfg_path="" intra_roce="${HCCL_INTRA_ROCE_ENABLE:-0}"
   if [ "$ENABLE_KV_POOL" = "1" ]; then
     # shellcheck source=/dev/null
     source "$SCRIPT_DIR/lib/base.sh"
