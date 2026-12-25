@@ -65,8 +65,66 @@ fi
 
 JEMALLOC_PATH="$(base_jemalloc "$IMAGE" 2>/dev/null || true)"
 EXTRA_ENVS=()
+
+# 可选：单卡一键启用 Mooncake Store Host RAM KV 池（ENABLE_KV_POOL=1）
+ENABLE_KV_POOL="${ENABLE_KV_POOL:-0}"
+KV_POOL_AUTO_CFG=""
+if [ "$ENABLE_KV_POOL" = "1" ]; then
+  HAS_EXT_KV_CFG=0
+  for _arg in "$@"; do
+    [ "$_arg" = "--kv-transfer-config" ] && HAS_EXT_KV_CFG=1
+  done
+  if [ "$HAS_EXT_KV_CFG" = "0" ]; then
+    KV_POOL_SEG_SIZE="${KV_POOL_SEG_SIZE:-64GB}"
+    KV_POOL_MASTER_NAME="${KV_POOL_MASTER_NAME:-${NAME}-mooncake-master}"
+    KV_POOL_MASTER_HOST="${KV_POOL_MASTER_HOST:-127.0.0.1}"
+    KV_POOL_MASTER_PORT="${KV_POOL_MASTER_PORT:-50088}"
+    KV_POOL_METRICS_PORT="${KV_POOL_METRICS_PORT:-9003}"
+    KV_POOL_TENANT="${KV_POOL_TENANT:-qwen4_${VARIANT//-/_}}"
+    KV_POOL_LOOKUP_RPC_PORT="${KV_POOL_LOOKUP_RPC_PORT:-0}"
+    MOONCAKE_CONFIG_PATH="${MOONCAKE_CONFIG_PATH:-$INST_DIR/mooncake.json}"
+    VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-BLHNC}"
+    PYTHONHASHSEED="${PYTHONHASHSEED:-0}"
+    if [ "$DRY_RUN" != "1" ]; then
+      cat > "$MOONCAKE_CONFIG_PATH" <<MCEOF
+{
+    "metadata_server": "P2PHANDSHAKE",
+    "protocol": "ascend",
+    "device_name": "",
+    "master_server_address": "${KV_POOL_MASTER_HOST}:${KV_POOL_MASTER_PORT}",
+    "global_segment_size": "${KV_POOL_SEG_SIZE}",
+    "preferred_segment": true,
+    "prefer_alloc_in_same_node": true,
+    "enable_ssd_offload": false,
+    "tenant_id": "${KV_POOL_TENANT}"
+}
+MCEOF
+      if ! curl -sf --max-time 2 "http://${KV_POOL_MASTER_HOST}:${KV_POOL_METRICS_PORT}/metrics" >/dev/null 2>&1; then
+        docker rm -f "$KV_POOL_MASTER_NAME" >/dev/null 2>&1 || true
+        docker run -d --name "$KV_POOL_MASTER_NAME" --network host \
+          "$IMAGE" \
+          /usr/local/python3.12.13/bin/mooncake_master \
+            --rpc_port "$KV_POOL_MASTER_PORT" \
+            --metrics_port "$KV_POOL_METRICS_PORT" \
+            --eviction_high_watermark_ratio 0.85 \
+            --eviction_ratio 0.05 \
+            --default_kv_lease_ttl 30000 >/dev/null
+        sleep 2
+        echo "[start] kv_pool master=$KV_POOL_MASTER_NAME (${KV_POOL_MASTER_HOST}:${KV_POOL_MASTER_PORT}, seg=${KV_POOL_SEG_SIZE})"
+      fi
+    fi
+    KV_POOL_AUTO_CFG="{\"kv_connector\":\"AscendStoreConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"backend\":\"mooncake\",\"lookup_rpc_port\":\"${KV_POOL_LOOKUP_RPC_PORT}\"}}"
+  fi
+fi
+
 [ -n "${VLLM_KV_CACHE_LAYOUT:-}" ] && EXTRA_ENVS+=(-e "VLLM_KV_CACHE_LAYOUT=$VLLM_KV_CACHE_LAYOUT")
 [ -n "${VLLM_MOONCAKE_CONNECTOR_TIMEOUT:-}" ] && EXTRA_ENVS+=(-e "VLLM_MOONCAKE_CONNECTOR_TIMEOUT=$VLLM_MOONCAKE_CONNECTOR_TIMEOUT")
+[ -n "${PYTHONHASHSEED:-}" ] && EXTRA_ENVS+=(-e "PYTHONHASHSEED=$PYTHONHASHSEED")
+[ -n "${HCCL_INTRA_ROCE_ENABLE:-}" ] && EXTRA_ENVS+=(-e "HCCL_INTRA_ROCE_ENABLE=$HCCL_INTRA_ROCE_ENABLE")
+if [ -n "${MOONCAKE_CONFIG_PATH:-}" ]; then
+  EXTRA_MOUNTS+=(-v "$MOONCAKE_CONFIG_PATH:$MOONCAKE_CONFIG_PATH:ro")
+  EXTRA_ENVS+=(-e "MOONCAKE_CONFIG_PATH=$MOONCAKE_CONFIG_PATH")
+fi
 if [ -n "$JEMALLOC_PATH" ]; then
   EXTRA_ENVS+=(-e "LD_PRELOAD=$JEMALLOC_PATH")
   echo "[start] ld_preload=$JEMALLOC_PATH"
@@ -128,6 +186,10 @@ fi
 
 if [ "${PLE_CPU_OFFLOAD:-1}" = "1" ]; then
   VLLM_ARGS+=(--engram-config '{"cpu_offload":true,"dp_shared_memory":false}')
+fi
+
+if [ -n "$KV_POOL_AUTO_CFG" ]; then
+  VLLM_ARGS+=(--kv-transfer-config "$KV_POOL_AUTO_CFG")
 fi
 
 if [ -n "${PROFILE_DIR:-}" ]; then

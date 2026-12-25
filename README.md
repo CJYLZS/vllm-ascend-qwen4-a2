@@ -12,8 +12,8 @@
 
 | 模型 | 部署模式 | 启动脚本 / 配置 | 核心实测亮点（`512K`, `MTP=2`, `SK=1`） | 详细文档与实测 |
 |---|---|---|---|---|
-| `Qwen4-35B-A3B-w4a8` | **单卡 `TP=1` 混跑** | `start-server.sh` + `models/35b-a3b.conf` | `8K/256K` 单流 ITL **`18.26 / 18.98 ms`**；`c=32` 聚合 **`1,351 tok/s`**；Prefill **`10.6K tok/s`**；精度 `137/145` 无损 | [docs/35b-a3b-tp1.md](docs/35b-a3b-tp1.md) |
-| `Qwen4-35B-A3B-w4a8` | **单机 PD 分离（任意 `xP+yD`）** | `start-pd.sh` + `bench/pd_vs_colocated_bench.py` | **`5P3D`**：冷 Prefill **`55.1K tok/s`**；**`2P6D`**：`8K→1K c=192` 聚合 **`8.6K–12.9K tok/s`**；混跑重压 ITL **`P99 ≤ 23 ms`**（较单卡混跑降 **~30×**） | [docs/35b-a3b-pd.md](docs/35b-a3b-pd.md) |
+| `Qwen4-35B-A3B-w4a8` | **单卡 `TP=1` 混跑** | `start-server.sh` + `models/35b-a3b.conf` | `8K/256K` 单流 ITL **`18.26 / 18.98 ms`**；`c=32` 聚合 **`1,351 tok/s`**；可选 Host RAM KV 池 **`93K` 召回 `18.4×` 加速**；精度 `137/145` 无损 | [docs/35b-a3b-tp1.md](docs/35b-a3b-tp1.md) |
+| `Qwen4-35B-A3B-w4a8` | **单机 PD 分离（任意 `xP+yD`）** | `start-pd.sh` + `bench/pd_vs_colocated_bench.py` | **`5P3D`**：冷 Prefill **`55.1K tok/s`**；**`2P6D`**：`c=192` 聚合 **`8.6K–12.9K tok/s`**；可选跨 P Host RAM KV 池 **`93K` `13.6×` 加速**（`15/15` 无损） | [docs/35b-a3b-pd.md](docs/35b-a3b-pd.md) |
 | Qwen4 其他尺寸规格 | 按需扩展 | `models/<variant>.conf` | 规划中 | — |
 
 ---

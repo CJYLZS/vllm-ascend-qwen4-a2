@@ -30,6 +30,7 @@ bash start-server.sh
 | `STATIC_KERNEL` | `1` | `1` 启用静态核 + 快照秒级快加载；`0` 跳过静态核快速调试 |
 | `MULTISTREAM_SHARED_EXPERT` | `true` | 配合 `0010` 仅在 `num_tokens <= 512`（Decode）启用多流重叠，Prefill 自动关闭 |
 | `PGO_SO` | *(可选)* | 注入 PGO 优化 `libpython3.12.so.1.0`，不设置时自动使用容器默认 Python |
+| `ENABLE_KV_POOL` / `KV_POOL_SEG_SIZE` | `0` / `64GB` | 设为 `1` 时自动起 `mooncake_master` 并挂载 Host RAM KV 池（`AscendStoreConnector`，零 hugepages 改动） |
 
 ---
 
@@ -83,7 +84,29 @@ bash start-server.sh
 
 ---
 
-### 3. 真实任务精度验收（对比裸 `v0.35.0rc1` 冻结基线）
+### 3. 可选：Host RAM KV 缓存池（Mooncake Store，`ENABLE_KV_POOL=1`）
+
+单卡 HBM KV 池容量约 `1.24M tokens`（`27.86 GiB`）。若宿主机内存充裕，可直接一键开启 Host RAM 二级缓存（**零代码补丁、零 hugepages 宿主机改动**）：
+
+```bash
+MODEL=/path/to/Qwen4-35B-A3B-w4a8 \
+SRC_DIR=./tree-v0350 \
+ENABLE_KV_POOL=1 KV_POOL_SEG_SIZE=64GB \
+bash start-server.sh
+```
+
+**真实 HBM LRU 驱逐后纯 Host RAM 召回实测（64 GiB 池，灌入 `11×93K` 独立长文将原前缀完全挤出 HBM 后复测）**：
+
+| 上下文 | Cold Prefill TTFT | **纯 Host RAM 召回 TTFT** | 加速比 | Local HBM 命中 | Needle 精度 |
+|---|---:|---:|---:|---:|---:|
+| `23K tokens`（`kvpool hit 95.1%`） | `2.687 s` | **`0.385 s`** | **`6.98×`** | `0.351 s` | `100%` |
+| `92.6K tokens`（`kvpool hit 99.5%`） | `10.301 s` | **`0.559 s`** | **`18.43×`** | `0.465 s` | `100%` |
+
+> 容量密度实测约 **`2.4 GB / 100K tokens`**（`~22 GB/s` 有效 Host→NPU 拉取带宽），`64 GiB` 约可常驻 `2.6M tokens`、`512 GiB` 可常驻 `~21M tokens` 温热 KV。
+
+---
+
+### 4. 真实任务精度验收（对比裸 `v0.35.0rc1` 冻结基线）
 
 | 评测集 | 裸基线 (`v0.35.0rc1`) | 优化后 (`0001–0012`, `MTP=2`, `SK=1`) | 差值 |
 |---|---:|---:|---:|

@@ -49,6 +49,14 @@ PROXY_AFFINITY_STRATEGY="${PROXY_AFFINITY_STRATEGY:-balanced}"
 PROXY_DECODE_MAX_SLACK="${PROXY_DECODE_MAX_SLACK:-4}"
 READY_TIMEOUT="${READY_TIMEOUT:-600}"
 
+# Optional Mooncake Store shared Host RAM KV pool across all P nodes (D stays pure MooncakeConnectorV2)
+ENABLE_KV_POOL="${ENABLE_KV_POOL:-0}"
+KV_POOL_SEG_SIZE="${KV_POOL_SEG_SIZE:-64GB}"
+KV_POOL_MASTER_PORT="${KV_POOL_MASTER_PORT:-50088}"
+KV_POOL_METRICS_PORT="${KV_POOL_METRICS_PORT:-9003}"
+KV_POOL_TENANT="${KV_POOL_TENANT:-qwen4_${VARIANT//-/_}_pd}"
+KV_POOL_MASTER_NAME="${KV_POOL_MASTER_NAME:-${PREFIX}-mooncake-master}"
+
 IFS=',' read -r -a P_ARR <<< "$P_DEVS"
 IFS=',' read -r -a D_ARR <<< "$D_DEVS"
 
@@ -62,6 +70,9 @@ stop_cluster() {
   local names=()
   for i in "${!P_ARR[@]}"; do names+=("${PREFIX}-p${i}"); done
   for i in "${!D_ARR[@]}"; do names+=("${PREFIX}-d${i}"); done
+  if docker ps -a --format '{{.Names}}' | grep -qx "$KV_POOL_MASTER_NAME"; then
+    names+=("$KV_POOL_MASTER_NAME")
+  fi
   docker rm -f "${names[@]}" >/dev/null 2>&1 || true
   echo "[pd] stopped ${#names[@]} containers."
 }
@@ -85,11 +96,56 @@ status_cluster() {
   local pst="DOWN"
   curl -sf --max-time 2 "http://127.0.0.1:${PROXY_PORT}/healthcheck" >/dev/null 2>&1 && pst="UP"
   echo "  Proxy (:${PROXY_PORT}): $pst"
+  if docker ps --format '{{.Names}}' | grep -qx "$KV_POOL_MASTER_NAME"; then
+    local mtxt cap_b clients keys
+    mtxt="$(curl -sf --max-time 2 "http://127.0.0.1:${KV_POOL_METRICS_PORT}/metrics" 2>/dev/null || true)"
+    cap_b="$(echo "$mtxt" | awk '/^master_total_capacity_bytes /{print $2; exit}')"
+    clients="$(echo "$mtxt" | awk '/^master_active_clients /{print $2; exit}')"
+    keys="$(echo "$mtxt" | awk '/^master_key_count /{print $2; exit}')"
+    local cap_gb="0"
+    [ -n "$cap_b" ] && cap_gb="$((cap_b / 1073741824))"
+    echo "  KV Pool Master (${KV_POOL_MASTER_NAME}, :${KV_POOL_MASTER_PORT}): UP (capacity=${cap_gb} GiB, clients=${clients:-0}, keys=${keys:-0})"
+  fi
 }
 
 up_cluster() {
   : "${MODEL:?请设置 MODEL=/path/to/Qwen4-35B-A3B-w4a8}"
-  echo "[pd] launching ${#P_ARR[@]}P${#D_ARR[@]}D (P_DEVS=${P_DEVS}, D_DEVS=${D_DEVS}, D_SK=${D_STATIC_KERNEL}, proxy=:${PROXY_PORT})"
+  echo "[pd] launching ${#P_ARR[@]}P${#D_ARR[@]}D (P_DEVS=${P_DEVS}, D_DEVS=${D_DEVS}, D_SK=${D_STATIC_KERNEL}, kv_pool=${ENABLE_KV_POOL}, proxy=:${PROXY_PORT})"
+
+  local mc_cfg_path="" intra_roce=""
+  if [ "$ENABLE_KV_POOL" = "1" ]; then
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/lib/base.sh"
+    local master_img="${IMAGE:-${BASE_IMAGE:?}}"
+    local rt_root="${RUNTIME_ROOT:-$SCRIPT_DIR/runtime}"
+    mkdir -p "$rt_root"
+    mc_cfg_path="${MOONCAKE_CONFIG_PATH:-$rt_root/mooncake-pd.json}"
+    cat > "$mc_cfg_path" <<MCEOF
+{
+    "metadata_server": "P2PHANDSHAKE",
+    "protocol": "ascend",
+    "device_name": "",
+    "master_server_address": "127.0.0.1:${KV_POOL_MASTER_PORT}",
+    "global_segment_size": "${KV_POOL_SEG_SIZE}",
+    "preferred_segment": true,
+    "prefer_alloc_in_same_node": true,
+    "enable_ssd_offload": false,
+    "tenant_id": "${KV_POOL_TENANT}"
+}
+MCEOF
+    docker rm -f "$KV_POOL_MASTER_NAME" >/dev/null 2>&1 || true
+    docker run -d --name "$KV_POOL_MASTER_NAME" --network host \
+      "$master_img" \
+      /usr/local/python3.12.13/bin/mooncake_master \
+        --rpc_port "$KV_POOL_MASTER_PORT" \
+        --metrics_port "$KV_POOL_METRICS_PORT" \
+        --eviction_high_watermark_ratio 0.85 \
+        --eviction_ratio 0.05 \
+        --default_kv_lease_ttl 30000 >/dev/null
+    sleep 2
+    intra_roce="1"
+    echo "[pd] kv_pool master=${KV_POOL_MASTER_NAME} (:${KV_POOL_MASTER_PORT}, seg=${KV_POOL_SEG_SIZE}/P, RoCE=1)"
+  fi
 
   local p_ports=() p_hosts=() d_ports=() d_hosts=()
 
@@ -100,7 +156,12 @@ up_cluster() {
     local cname="${PREFIX}-p${i}"
     p_ports+=("$port")
     p_hosts+=("127.0.0.1")
-    local kv_cfg="{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"kv_producer\",\"kv_port\":\"${kv_port}\",\"engine_id\":\"prefill-${i}\",\"kv_connector_extra_config\":{\"use_ascend_direct\":true,\"prefill\":{\"dp_size\":1,\"tp_size\":1},\"decode\":{\"dp_size\":1,\"tp_size\":1}}}"
+    local kv_cfg
+    if [ "$ENABLE_KV_POOL" = "1" ]; then
+      kv_cfg="{\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_producer\",\"engine_id\":\"prefill-${i}\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"kv_producer\",\"kv_port\":\"${kv_port}\",\"kv_connector_extra_config\":{\"use_ascend_direct\":true,\"prefill\":{\"dp_size\":1,\"tp_size\":1},\"decode\":{\"dp_size\":1,\"tp_size\":1}}},{\"kv_connector\":\"AscendStoreConnector\",\"kv_role\":\"kv_producer\",\"kv_connector_extra_config\":{\"backend\":\"mooncake\",\"lookup_rpc_port\":\"${i}\"}}]}}"
+    else
+      kv_cfg="{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"kv_producer\",\"kv_port\":\"${kv_port}\",\"engine_id\":\"prefill-${i}\",\"kv_connector_extra_config\":{\"use_ascend_direct\":true,\"prefill\":{\"dp_size\":1,\"tp_size\":1},\"decode\":{\"dp_size\":1,\"tp_size\":1}}}"
+    fi
     NAME="$cname" \
     PORT="$port" \
     NPU_DEVICES="$dev" \
@@ -112,6 +173,9 @@ up_cluster() {
     GPU_UTIL="$P_GPU_UTIL" \
     VLLM_KV_CACHE_LAYOUT=BLHNC \
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT=1800 \
+    PYTHONHASHSEED=0 \
+    MOONCAKE_CONFIG_PATH="$mc_cfg_path" \
+    HCCL_INTRA_ROCE_ENABLE="$intra_roce" \
     bash "$SCRIPT_DIR/start-server.sh" \
       --kv-transfer-config "$kv_cfg"
   done
@@ -135,6 +199,8 @@ up_cluster() {
     GPU_UTIL="$D_GPU_UTIL" \
     VLLM_KV_CACHE_LAYOUT=BLHNC \
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT=1800 \
+    PYTHONHASHSEED=0 \
+    HCCL_INTRA_ROCE_ENABLE="$intra_roce" \
     bash "$SCRIPT_DIR/start-server.sh" \
       --kv-transfer-config "$kv_cfg"
   done

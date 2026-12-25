@@ -89,7 +89,7 @@ P_DEVS=0,1 D_DEVS=2,3,4,5,6,7 bash start-pd.sh stop
 
 > 复现命令：`python3 bench/pd_vs_colocated_bench.py --colocated-url http://127.0.0.1:8010/v1 --pd-url http://127.0.0.1:8020/v1 --model Qwen4-35B-A3B`
 
-#### 场景 A：突发冷 Prefill 冲击（背景 `2×33K` 冷 Prefill + 前景 `c=8` 流式 Decode 300 tok）
+#### 场景 A：突发冷 Prefill 冲击（背景 `2×33K` 冷 Prefill + 前景 `c=8` 流式 Decode 300 tokens）
 
 | 指标 | 单卡混跑 (`SK=1`) | `5P3D` (`D SK=1`) | `2P6D` (`D SK=1`) |
 |---|---:|---:|---:|
@@ -113,3 +113,29 @@ P_DEVS=0,1 D_DEVS=2,3,4,5,6,7 bash start-pd.sh stop
 - **多轮 RDMA 流量削减（4 会话 × 4 轮 ~`16K`）**：启用 `--enable-prefill-affinity --enable-decode-affinity --affinity-strategy balanced` 后，Turn 2–4 端到端时延下降 **-72%**，D 节点跨卡拉取量从 **`440.3 MB (27.3 ms)`** 降至 **`92.3 MB (5.2 ms)`**（**RDMA 字节削减 -79.0%，传输提速 5.2×**）。
 - **热点过载溢出（`--decode-affinity-max-slack 4`）**：同 `user` 12 路并发请求在 2D 下自动按 `8 : 4` 溢出到空闲 D 卡，防单卡尾延迟崩盘。
 - **长上下文精度无损**：`Multi-Needle (15 题, 16K–256K)` **`15/15 (100.0%)`**（与单卡基线完全一致）。
+
+---
+
+### 5. 可选：多 P 节点共享 Host RAM KV 池（`ENABLE_KV_POOL=1`）
+
+当多 P 节点并发处理大量长上下文会话或发生亲和溢出时，可一键开启跨 P 共享 Host RAM KV 池（P 节点自动挂载 `MultiConnector(MooncakeConnectorV2 + AscendStoreConnector)` 并启用 `HCCL_INTRA_ROCE_ENABLE=1`，**D 节点保持纯 `MooncakeConnectorV2 + SK=1` 零侵入、零 Decode 损耗**）：
+
+```bash
+MODEL=/path/to/Qwen4-35B-A3B-w4a8 \
+SRC_DIR=./tree-v0350 \
+P_DEVS=0,1 D_DEVS=2,3 \
+ENABLE_KV_POOL=1 KV_POOL_SEG_SIZE=64GB \
+bash start-pd.sh up
+```
+
+> 注意：A2 跨容器共享 Host RAM 池需走 RoCE（脚本自动设 `HCCL_INTRA_ROCE_ENABLE=1`），参与 `P_DEVS` / `D_DEVS` 的 NPU 需确保 `hccn_tool` 光口处于 `link status: UP`。
+
+**`2P1D` 跨 P 节点共享池实测（P0 冷预填充写池 → 本地 0% 缓存的 P1 跨卡命中 Host RAM → D0 无损解码并回答新问题）**：
+
+| 上下文 | `P0→D0` Cold Prefill | **`P1→D0` 跨 P Host RAM 命中** | 加速比 | P1 外部命中率 | 跨 P 新问题 Needle 精度 |
+|---|---:|---:|---:|---:|---:|
+| `23K tokens` | `2.442 s` | **`0.622 s`** | **`3.93×`** | `95.7%` | `100%` |
+| `93K tokens` | `9.456 s` | **`0.695 s`** | **`13.60×`** | `99.2%` | `100%` |
+
+- **跨 P 全量精度回归**：3 份独立 `20K` 文档 × 5 枚密码（P0 写池 → P1 跨卡召回 → D0 解码）实测 **`15/15 (100.0%)`**。
+- **RoCE RDMA 带宽**：开启 `HCCL_INTRA_ROCE_ENABLE=1` 后，P→D 跨卡搬运实测达 **`20.57 GB/s`**（93K `2.21 GB` 仅 `107.3 ms`，跨 P 多轮增量 `92.3 MB` 仅 `4.96 ms`）。
