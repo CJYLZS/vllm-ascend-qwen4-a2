@@ -4,7 +4,7 @@
 
 | 序号 | 补丁文件 | 核心作用 | 来源 / 致谢（Apache-2.0） |
 |---|---|---|---|
-| `0001` | `0001-static-kernel-fast-reload.patch` | `static_kernel` 编译产物持久化快照与重启秒级快加载（`~0.6s` 复用，跳过重复编译） | 自研移植（源自 [vllm-ascend-deepseek-v41-a2](https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2)，适配 `v0.35.0rc1`） |
+| `0001` | `0001-static-kernel-fast-reload.patch` | 静态核（`static_kernel`）编译产物持久化缓存，重启秒级加载跳过重复编译 | 自研移植（源自 [vllm-ascend-deepseek-v41-a2](https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2)，适配 `v0.35.0rc1`） |
 | `0002` | `0002-pr26815-a2-textgr-small-batch.patch` | 910B (A2) 小批量 `TextGatedResidual` 融合优化，消除 Decode 阶段 `~4.1 ms/step` 瓶颈 | 上游 [vllm-ascend PR #26815](https://github.com/vllm-project/vllm-ascend/pull/26815) |
 | `0003` | `0003-pr26863-gdn-fused-inproj.patch` | GDN 层 `in_proj` 融合投影，减少算子下发与访存开销 | 上游 [vllm-ascend PR #26863](https://github.com/vllm-project/vllm-ascend/pull/26863) |
 | `0004` | `0004-pr27589-a2-triton-block-batching.patch` | 910B (A2) Triton 块级批处理调度优化 | 上游 [vllm-ascend PR #27589](https://github.com/vllm-project/vllm-ascend/pull/27589) |
@@ -17,3 +17,4 @@
 | `0011` | `0011-pr28188-qwen4-triton-gdn-gate-qsa.patch` | Qwen4 Triton GDN / Shared Expert Gate-Add / QSA 核函数优化 | 上游 [vllm-ascend PR #28188](https://github.com/vllm-project/vllm-ascend/pull/28188) |
 | `0012` | `0012-pr26924-qsa-rope-cache-gather.patch` | QSA RoPE 缓存行融合 Gather Triton 核函数 | 上游 [vllm-ascend PR #26924](https://github.com/vllm-project/vllm-ascend/pull/26924) |
 | `0013` | `0013-pr27287-pd-proxy-decode-affinity-balanced-lru.patch` | PD Proxy 支持 Decode 侧前缀亲和、无偏斜均衡 LRU 放置与非对称过载溢出保护 | 上游 [vllm-ascend PR #27287](https://github.com/vllm-project/vllm-ascend/pull/27287) |
+| `0014` | `0014-pr27039-pr27040-qwen4-mtp-lmhead-nz-and-fused-metadata.patch` | 主模型 `lm_head` 转 `FRACTAL_NZ`、MTP 隐状态快速缓冲（兼容未开启静态核的 `npugraph_ex` 模式）与 Triton 融合 GBSA 元数据准备，Decode 全并发再提速 `3.4%–4.2%` | 上游 [vllm-ascend PR #27039](https://github.com/vllm-project/vllm-ascend/pull/27039) + [PR #27040](https://github.com/vllm-project/vllm-ascend/pull/27040)（本仓库适配 `v0.35.0rc1`） |

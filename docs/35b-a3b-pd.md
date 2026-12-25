@@ -1,16 +1,16 @@
-# Qwen4-35B-A3B 单机 PD 分离部署与实测（`xP+yD`, `MooncakeConnectorV2`, `D SK=1`）
+# Qwen4-35B-A3B 单机 PD 分离部署与实测（`xP+yD`, `MooncakeConnectorV2`）
 
 > 返回主入口：[README.md](../README.md) | 单卡混跑部署：[docs/35b-a3b-tp1.md](35b-a3b-tp1.md)
 
 - **核心架构**：全 `TP=1` 积木式 **`xP + yD`**（支持单机 2–8 卡任意配比，如 `1P1D`、`2P2D`、`5P3D`、`2P6D`、`4P4D`）+ `MooncakeConnectorV2`（机内 ADXL 直连）+ `0013`（上游 `#27287`）P+D 双侧前缀亲和 Proxy。
-- **Decode 零损耗复用**：所有 D 节点通过 `VLLM_KV_CACHE_LAYOUT=BLHNC` 在 **`0.55–0.58 s`** 内直接复用单卡 `SK=1` 静态核快照；P 节点关闭图捕获与静态核（`CUDAGRAPH_MODE=NONE`, `STATIC_KERNEL=0`）专注长上下文 Prefill。
-- **可选跨 P Host RAM KV 池**：设 `ENABLE_KV_POOL=1` 即可让全部 P 节点共享宿主机大内存池（`MultiConnector`），**D 节点保持纯 `MooncakeConnectorV2 + SK=1` 零侵入**。
+- **角色差异化配置**：P 节点关闭图捕获与静态核（`CUDAGRAPH_MODE=NONE`, `STATIC_KERNEL=0`）并放大单步批处理上限（`16384`）专注长上下文 Prefill；D 节点开启 `FULL_DECODE_ONLY` 与静态核优化（`D_STATIC_KERNEL=1`）专注低时延高并发 Decode。
+- **可选跨 P Host RAM KV 池**：设 `ENABLE_KV_POOL=1` 即可让全部 P 节点共享宿主机大内存池（`MultiConnector`），**D 节点保持纯 `MooncakeConnectorV2` 零侵入**。
 
 ---
 
 ## 1. 实测数据
 
-### 1.1 两种典型 8 卡配比总览（`5P3D` vs `2P6D`，D 节点全开 `SK=1`）
+### 1.1 两种典型 8 卡配比总览（`5P3D` vs `2P6D`）
 
 | 维度 | **`5P3D`**（重 Prefill / 长上下文 Agent） | **`2P6D`**（重 Decode / 深度思考高并发输出） |
 |---|---:|---:|
@@ -18,11 +18,10 @@
 | **冷 Prefill `115K` 并发** | **`47,879 tok/s`** (`c=5`, `11.99 s`) | **`19,241 tok/s`** (`c=2`, `11.95 s`) |
 | **稳态 Decode `8K` 单流 (`c=1`)** | **`18.32 ms/step`** (`114.8 tok/s`) | **`18.13 ms/step`** (`110.3–165.4 tok/s`, `A=2.0–3.0`) |
 | **满载 Decode 聚合 (`32/D`)** | **`4,668 tok/s`** (`c=96`, `8K→512`, `45.02 ms/step`) | **`8,572 / 10,715 / 12,858 tok/s`** (`c=192`, `8K→1K`, `A=2.0/2.5/3.0`) |
-| **D 节点 `SK=1` 启动复用** | `0.56–0.58 s`（3/3 命中） | `0.55–0.58 s`（6/6 命中） |
 | **跨卡 Mooncake 带宽** | `16.1–16.5 GB/s`（HCCS）/ `20.6 GB/s`（RoCE） | `16.1–16.5 GB/s`（HCCS）/ `20.6 GB/s`（RoCE） |
 | **适用业务画像** | 冷输入 : 输出 > `12:1`（多文档分析、重冷输入 Agent） | 冷输入 : 输出 ≤ `3:1`（长思考链、高缓存命中、大并发生成） |
 
-### 1.2 `2P6D`（`6D SK=1`）标准 `1K` 输出稳态 Decode（`ignore_eos=True`）
+### 1.2 `2P6D` 标准 `1K` 输出稳态 Decode（`ignore_eos=True`）
 
 > 归一化公式与单卡文档一致：`TPS_stream(A) = 1000 × A / ITL_step`，`TPS_agg(A) = C × TPS_stream(A)`（实测 `A_spec = 2.19–2.27`）。
 
@@ -50,7 +49,7 @@
 
 **场景 A：突发冷 Prefill 冲击（背景 `2×33K` 冷 Prefill + 前景 `c=8` 流式 Decode 300 tokens）**：
 
-| 指标 | 单卡混跑 (`SK=1`) | `5P3D` (`D SK=1`) | `2P6D` (`D SK=1`) |
+| 指标 | 单卡混跑 | `5P3D` | `2P6D` |
 |---|---:|---:|---:|
 | 背景 `33K` 冷 Prefill 平均时延 | `11.62 s` | **`3.23 s`** (-3.6×) | **`3.21 s`** (-3.6×) |
 | 前景 TTFT P50 | `2,386 ms` | **`735 ms`** (-3.2×) | **`1,664 ms`** |
@@ -60,7 +59,7 @@
 
 **场景 B：多轮 Agent 长上下文（4 会话 × 4 轮 ~`16K` + 后台 `1×33K` 冷 Prefill）**：
 
-| 指标 | 单卡混跑 (`SK=1`) | `5P3D` (`D SK=1`) | `2P6D` (`D SK=1`) |
+| 指标 | 单卡混跑 | `5P3D` | `2P6D` |
 |---|---:|---:|---:|
 | Turn 1 冷启动 TTFT P50 | `8,173 ms` | **`1,599 ms`** (-5.1×) | **`3,691 ms`** (-2.2×) |
 | **Turn 2–4 热前缀 TTFT P50** | `2,288 ms` | **`384 ms`** (-6.0×) | **`664 ms`** (-3.4×) |
@@ -70,7 +69,7 @@
 
 ### 1.4 跨 P 节点共享 Host RAM KV 池实测（`ENABLE_KV_POOL=1`, `2P1D` 128 GiB 池）
 
-P0 冷预填充写池 → 本地 0% 缓存的 P1 跨卡从 Host RAM 召回 → D0（纯 `MooncakeConnectorV2 + SK=1`）无损解码并回答文档中**不同的第二枚密码**：
+P0 冷预填充写池 → 本地 0% 缓存的 P1 跨卡从 Host RAM 召回 → D0（纯 `MooncakeConnectorV2`）无损解码并回答文档中**不同的第二枚密码**：
 
 | 上下文 | `P0→D0` Cold Prefill | **`P1→D0` 跨 P Host RAM 命中** | 加速比 | P1 外部命中率 | 跨 P 新问题 Needle 精度 |
 |---|---:|---:|---:|---:|---:|
@@ -85,14 +84,14 @@ P0 冷预填充写池 → 本地 0% 缓存的 P1 跨卡从 Host RAM 召回 → D
 
 ## 2. 快速开始（`start-pd.sh`）
 
-完成主文档中的[下载权重与打补丁步骤](../README.md#公共前置步骤所有部署模式共用)（含 `0013` 补丁）后，一键编排任意 `xP+yD`：
+完成主文档中的[下载权重与打补丁步骤](../README.md#公共前置步骤所有部署模式共用)（含 `0013` / `0014` 补丁）后，一键编排任意 `xP+yD`：
 
 ### 2.1 默认启动（8 卡 `5P3D` / `2P6D`）
 
 ```bash
 export MODEL=/path/to/Qwen4-35B-A3B-w4a8
 export SRC_DIR="$(pwd)/tree-v0350"
-export CACHE_DIR=/var/cache/qwen4-v035/35b-a3b   # 建议复用单卡生成的 SK=1 快照目录
+export CACHE_DIR=/var/cache/qwen4-v035/35b-a3b   # 编译与静态核缓存目录（与单卡共用可避免重复编译）
 
 # 场景 1：5P3D（重 Prefill / 长上下文 Agent）
 P_DEVS=0,1,2,3,4 D_DEVS=5,6,7 bash start-pd.sh up
@@ -116,7 +115,7 @@ ENABLE_KV_POOL=1 KV_POOL_SEG_SIZE=64GB \
 bash start-pd.sh up
 ```
 
-> **注意**：A2 跨容器共享 Host RAM 池需走 RoCE（脚本自动设 `HCCL_INTRA_ROCE_ENABLE=1`），参与 `P_DEVS` / `D_DEVS` 的 NPU 需确保 `hccn_tool -i <id> -link -g` 处于 `link status: UP`。若本机尚未生成 `SK=1` 快照，可首次传 `D_STATIC_KERNEL=0` 快速验证，或先单卡运行一次 `start-server.sh` 生成共享快照。
+> **注意**：A2 跨容器共享 Host RAM 池需走 RoCE（脚本自动设 `HCCL_INTRA_ROCE_ENABLE=1`），参与 `P_DEVS` / `D_DEVS` 的 NPU 需确保 `hccn_tool -i <id> -link -g` 处于 `link status: UP`。若本机尚未编译静态核缓存，首次快速验证可传 `D_STATIC_KERNEL=0`，或先单卡运行一次 `start-server.sh` 完成静态核编译后与多个 D 节点共享 `CACHE_DIR`。
 
 ---
 
@@ -135,10 +134,10 @@ bash start-pd.sh up
 | | `P_CUDAGRAPH_MODE` / `P_STATIC_KERNEL` | `NONE` / `0` | P 节点免图捕获、免静态核编译（`0.0 GiB` 图显存） |
 | | `P_MULTISTREAM_SHARED_EXPERT` | `false` | P 节点关闭共享专家多流（Prefill 阶段无实际并行，消除同步事件） |
 | | `P_GPU_UTIL` / `P_BLOCKS_OVERRIDE` | `0.94` / `1109` | P 节点 HBM 利用率与块数配置 |
-| **Decode 角色** | `D_MAX_BATCHED_TOKENS` | `4096` | D 节点单步最大批处理 token 数 |
-| | `D_CUDAGRAPH_MODE` / `D_STATIC_KERNEL` | `FULL_DECODE_ONLY` / `1` | D 节点默认启用 `SK=1` 秒级复用单卡静态核快照 |
+| **Decode 角色** | `D_MAX_BATCHED_TOKENS` | `4096` | D 节点单步最大批处理 token 数（保持与单卡一致以便共享静态核缓存） |
+| | `D_CUDAGRAPH_MODE` / `D_STATIC_KERNEL` | `FULL_DECODE_ONLY` / `1` | D 节点默认开启图捕获与静态核编译优化（首次快速调试可设为 `0`） |
 | | `D_MULTISTREAM_SHARED_EXPERT` | `true` | D 节点开启共享专家多流并行 |
-| | `D_GPU_UTIL` / `D_BLOCKS_OVERRIDE` | `0.94` / `1109` | D 节点锁 `1109` blocks 确保精确命中 `0001` 快照 |
+| | `D_GPU_UTIL` / `D_BLOCKS_OVERRIDE` | `0.94` / `1109` | D 节点默认 `1109` blocks 与单卡一致（压测峰值 HBM `~93.2%–94.6%`；P 节点 `16K` prefill 峰值达 `98.5%`，勿调高 `P_BLOCKS_OVERRIDE`） |
 | **跨卡传输** | `HCCL_INTRA_ROCE_ENABLE` | `1` | 默认启用机内 RoCE（20.6 GB/s vs HCCS 16.1 GB/s，降低 P→D 传输延迟） |
 | **双侧亲和 Proxy** | `PROXY_PREFILL_AFFINITY` / `PROXY_DECODE_AFFINITY` | `1` / `1` | 启用 `0013`（`#27287`）P+D 双侧前缀亲和，削减跨卡 RDMA |
 | | `PROXY_AFFINITY_STRATEGY` | `balanced` | 均衡 LRU 放置策略（防长尾偏斜） |
@@ -147,7 +146,7 @@ bash start-pd.sh up
 | | `KV_POOL_SEG_SIZE` | `64GB` | 每张 P 卡贡献给共享池的 Host RAM 容量（`2P` 即 `128 GiB`，`5P` 即 `320 GiB`） |
 | | `KV_POOL_MASTER_PORT` / `KV_POOL_METRICS_PORT` | `50088` / `9003` | `mooncake_master` RPC 与 Prometheus 指标端口 |
 | | `KV_POOL_TENANT` | `qwen4_35b_a3b_pd` | 共享 KV 池租户命名空间 |
-| **通用透传** | `MODEL` / `SRC_DIR` / `CACHE_DIR` / `PGO_SO` | 同 `start-server.sh` | 权重、补丁树、共享 `SK=1` 缓存目录、PGO 优化库 |
+| **通用透传** | `MODEL` / `SRC_DIR` / `CACHE_DIR` / `PGO_SO` | 同 `start-server.sh` | 权重、补丁树、编译与静态核缓存目录、PGO 优化库 |
 
 ---
 

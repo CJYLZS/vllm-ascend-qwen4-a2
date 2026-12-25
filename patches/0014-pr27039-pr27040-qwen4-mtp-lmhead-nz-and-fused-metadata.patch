@@ -1,0 +1,1517 @@
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 2c65b7c1e..b681a69af 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -663,6 +663,17 @@ class ExpertOffloadConfig:
+         return self
+ 
+ 
++@config(config=ConfigDict(extra="forbid", frozen=True))
++class Qwen4ExpOptimizationConfig:
++    """Independent switches for Qwen4Exp MTP optimizations."""
++
++    fast_mtp_hidden_buffer: bool = True
++    mtp_local_argmax: bool = True
++    lm_head_nz: bool = True
++    fused_step_metadata: bool = True
++    fused_mtp_entry: bool = True
++
++
+ @config
+ class AscendConfig:
+     """Configuration Object for additional_config from vllm.configs.
+@@ -823,6 +834,7 @@ class AscendConfig:
+ 
+     # ---- user-input switches: bool/int/list/str, auto type validation ----
+     enable_cpu_binding: bool = True
++    qwen4_exp: Qwen4ExpOptimizationConfig = dataclasses.field(default_factory=Qwen4ExpOptimizationConfig)
+     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+     multistream_dsv4_dsa_overlap: bool = True
+     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
+diff --git a/vllm_ascend/models/qwen4_exp/capabilities.py b/vllm_ascend/models/qwen4_exp/capabilities.py
+index 831828c99..9472c5ccd 100644
+--- a/vllm_ascend/models/qwen4_exp/capabilities.py
++++ b/vllm_ascend/models/qwen4_exp/capabilities.py
+@@ -1,9 +1,10 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Hardware capability gates shared by Qwen4Exp model components."""
++"""Hardware and feature capability gates shared by Qwen4Exp model components."""
+ 
+ from functools import lru_cache
+ from importlib.util import find_spec
+ 
++from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.device.device_config import get_ascend_device_type
+ from vllm_ascend.device.hardware import AscendDeviceType
+ 
+@@ -20,3 +21,23 @@ def use_qsa_hotpath() -> bool:
+     if get_ascend_device_type() not in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}:
+         return False
+     return _QSA_KERNEL_BUNDLE_AVAILABLE
++
++
++def use_fast_mtp_hidden_buffer() -> bool:
++    return get_ascend_config().qwen4_exp.fast_mtp_hidden_buffer
++
++
++def use_mtp_local_argmax() -> bool:
++    return get_ascend_config().qwen4_exp.mtp_local_argmax
++
++
++def use_qwen4exp_lmhead_nz() -> bool:
++    return get_ascend_config().qwen4_exp.lm_head_nz
++
++
++def use_fused_step_metadata() -> bool:
++    return get_ascend_config().qwen4_exp.fused_step_metadata
++
++
++def use_fused_mtp_entry() -> bool:
++    return get_ascend_config().qwen4_exp.fused_mtp_entry
+diff --git a/vllm_ascend/models/qwen4_exp/input_adapter.py b/vllm_ascend/models/qwen4_exp/input_adapter.py
+index 14b1415c1..c99fd8cb6 100644
+--- a/vllm_ascend/models/qwen4_exp/input_adapter.py
++++ b/vllm_ascend/models/qwen4_exp/input_adapter.py
+@@ -18,8 +18,10 @@ from typing import Any
+ import torch
+ 
+ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
++from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
+ from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
+ 
++from . import capabilities
+ from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
+ from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
+ from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+@@ -232,6 +234,7 @@ class Qwen4ExpPreparedInputAdapter:
+         self._rope_workspaces: dict[tuple[int, int, torch.dtype, torch.device], _GrowableRopeWorkspace] = {}
+         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
++        self._gbsa_scratch: dict[tuple[torch.device, int, int], dict[str, torch.Tensor]] = {}
+         self.register_layers(layers)
+ 
+     def _stable_rope_buffers(
+@@ -667,6 +670,38 @@ class Qwen4ExpPreparedInputAdapter:
+         setattr(metadata, field, prepared)
+         prepared_this_step[signature] = prepared
+ 
++    def _get_gbsa_scratch(
++        self,
++        device: torch.device,
++        num_kv_heads: int,
++        rows: int,
++        max_groups: int,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        key = (device, num_kv_heads, max_groups)
++        entry = self._gbsa_scratch.get(key)
++        if entry is None or entry["visible"].shape[0] < rows:
++            cap_rows = max(256, rows)
++            entry = {
++                "visible": torch.empty((cap_rows,), dtype=torch.int32, device=device),
++                "sparse_count_flat": torch.empty((num_kv_heads * cap_rows,), dtype=torch.int32, device=device),
++                "sparse_idx_flat": torch.zeros(
++                    (num_kv_heads * cap_rows * max_groups,),
++                    dtype=torch.int32,
++                    device=device,
++                ),
++                "cu_q": torch.arange(cap_rows + 1, dtype=torch.int64, device=device),
++            }
++            self._gbsa_scratch[key] = entry
++        visible = entry["visible"][:rows]
++        sparse_count = entry["sparse_count_flat"][: num_kv_heads * rows].view(num_kv_heads, rows)
++        sparse_idx = entry["sparse_idx_flat"][: num_kv_heads * rows * max_groups].view(
++            num_kv_heads,
++            rows,
++            max_groups,
++        )
++        cu_q = entry["cu_q"][: rows + 1]
++        return visible, sparse_count, sparse_idx, cu_q
++
+     def _prepare_gbsa(
+         self,
+         layer: Any,
+@@ -758,27 +793,45 @@ class Qwen4ExpPreparedInputAdapter:
+             return
+         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
+             graph_cu_q.copy_(graph_offsets)
+-        # Match both Python indexing and the Triton preparation kernel: a
+-        # negative request index addresses from the end, so graph-padding -1
+-        # rows use the final request rather than request zero.
+-        req_i64 = token_to_req.to(torch.int64)
+-        visible = torch.minimum(
+-            positions.add(1).clamp_min(0),
+-            raw.seq_lens[req_i64],
+-        ).to(torch.int32)
+-        # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
+-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
+-        sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+-        sparse_idx = torch.zeros(
+-            (num_kv_heads, rows, max_groups),
+-            dtype=torch.int32,
+-            device=positions.device,
+-        )
+-        if cu_q is None:
+-            cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+-            kv_lengths = visible
++        if positions.device.type == "npu" and capabilities.use_fused_step_metadata():
++            visible, sparse_count, sparse_idx, scratch_cu_q = self._get_gbsa_scratch(
++                positions.device,
++                num_kv_heads,
++                rows,
++                max_groups,
++            )
++            qsa_metadata.prepare_gbsa_visible_and_counts(
++                positions,
++                raw.seq_lens,
++                token_to_req,
++                visible,
++                sparse_count,
++                rows=rows,
++                max_groups=max_groups,
++                compress_ratio=GBSA_COMPRESS_RATIO,
++                num_kv_heads=num_kv_heads,
++            )
++            if cu_q is None:
++                cu_q = scratch_cu_q
+         else:
+-            kv_lengths = raw.seq_lens
++            # Match both Python indexing and the Triton preparation kernel: a
++            # negative request index addresses from the end, so graph-padding -1
++            # rows use the final request rather than request zero.
++            req_i64 = token_to_req.to(torch.int64)
++            visible = torch.minimum(
++                positions.add(1).clamp_min(0),
++                raw.seq_lens[req_i64],
++            ).to(torch.int32)
++            counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
++            sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
++            sparse_idx = torch.zeros(
++                (num_kv_heads, rows, max_groups),
++                dtype=torch.int32,
++                device=positions.device,
++            )
++            if cu_q is None:
++                cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
++        kv_lengths = raw.seq_lens if request_layout else visible
+         # FULL graph slots can reserve more queries than a padded request has KV.
+         # Keep storage offsets for indexing and pass the usable causal span separately.
+         used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_quantized and request_layout else None
+@@ -834,6 +887,7 @@ class Qwen4ExpPreparedInputAdapter:
+                 else used_q
+             )
+             if request_layout:
++                req_i64 = token_to_req.to(torch.int64)
+                 req_idx = torch.where(req_i64 < 0, req_i64 + requests, req_i64)
+                 has_visible = ((positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
+             else:
+diff --git a/vllm_ascend/models/qwen4_exp/model.py b/vllm_ascend/models/qwen4_exp/model.py
+index f6c5314e3..50e383116 100644
+--- a/vllm_ascend/models/qwen4_exp/model.py
++++ b/vllm_ascend/models/qwen4_exp/model.py
+@@ -19,15 +19,24 @@ from itertools import islice
+ from typing import TYPE_CHECKING
+ 
+ import torch
++from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
+ from typing_extensions import Self
+ from vllm.config import VllmConfig
+ from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
+ from vllm.forward_context import get_forward_context
++from vllm.logger import logger
++from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    UnquantizedEmbeddingMethod,
++)
+ from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
+ from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
++from vllm.model_executor.models.utils import maybe_prefix
+ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
+ from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.sequence import IntermediateTensors
++from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ from vllm_ascend.device.device_config import get_ascend_device_type
+ from vllm_ascend.device.hardware import AscendDeviceType
+@@ -41,6 +50,7 @@ from vllm_ascend.models.qwen3_5_vl import (
+     _AscendProcessorMixin,
+     _AscendVLPreprocessMixin,
+ )
++from vllm_ascend.ops.triton.qwen4_exp import mtp_embedding as _mtp_embedding  # noqa: F401
+ from vllm_ascend.ops.triton.qwen4_exp.hc import (
+     grouped_gemma_rmsnorm,
+     hc_combine,
+@@ -48,8 +58,11 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
+     hc_gate_mix,
+     hc_silu,
+ )
++from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
++from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+ 
+ from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
++from .capabilities import use_fast_mtp_hidden_buffer, use_fused_mtp_entry, use_qwen4exp_lmhead_nz
+ from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+ from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
+ from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
+@@ -115,6 +128,109 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
+ upstream_model.GatedResidual = AscendTextGatedResidual
+ 
+ 
++def _record_mtp_hidden(sample: torch.Tensor, multi_hidden: torch.Tensor, layer_name: str) -> torch.Tensor:
++    """Write live rows outside the compiled graph to avoid a full-buffer slice_scatter."""
++    model = get_forward_context().no_compile_layers[layer_name]
++    buf = model._mtp_hidden_buffer
++    if buf is None:
++        raise RuntimeError(f"Qwen4Exp MTP hidden buffer {layer_name} is unavailable")
++    rows = multi_hidden.shape[0]
++    if rows > buf.shape[0]:
++        raise RuntimeError(f"Qwen4Exp MTP needs {rows} rows but the hidden buffer holds {buf.shape[0]}")
++    buf[:rows].copy_(multi_hidden)
++    # The op schema requires fresh storage even when a one-row slice is contiguous.
++    return sample.clone(memory_format=torch.contiguous_format)
++
++
++def _record_mtp_hidden_fake(sample: torch.Tensor, multi_hidden: torch.Tensor, layer_name: str) -> torch.Tensor:
++    return torch.empty_like(sample, memory_format=torch.contiguous_format)
++
++
++direct_register_custom_op(
++    op_name="qwen4_exp_record_mtp_hidden",
++    op_func=_record_mtp_hidden,
++    fake_impl=_record_mtp_hidden_fake,
++    mutates_args=[],
++)
++# The drafter reads the model-owned buffer after the target graph completes.
++_register_effectful_op(torch.ops.vllm.qwen4_exp_record_mtp_hidden.default, _EffectType.ORDERED)
++
++
++def try_fused_vocab_embedding(embed: torch.nn.Module | None, input_ids: torch.Tensor) -> torch.Tensor | None:
++    """Fuse the target and draft lookups only for plain, standard TP vocabulary shards."""
++    shard = getattr(embed, "shard_indices", None)
++    group = getattr(embed, "output_reduce_group", None)
++    weight = getattr(embed, "weight", None)
++    if (
++        getattr(embed, "parallel_mode", None) is not VocabParallelMode.STANDARD
++        or getattr(embed, "token_exchange_group", None) is not None
++        or getattr(embed, "tp_size", 1) <= 1
++        or shard is None
++        or shard.added_vocab_start_index != shard.added_vocab_end_index
++        or not isinstance(getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod)
++        or group is None
++        or getattr(group, "world_size", 1) <= 1
++        or not isinstance(weight, torch.Tensor)
++        or weight.ndim != 2
++    ):
++        return None
++    local = torch.ops.vllm.ascend_qwen4_exp_vocab_parallel_embedding(
++        input_ids, weight, int(shard.org_vocab_start_index), int(shard.org_vocab_end_index)
++    )
++    return torch.ops.vllm.all_reduce(local, group.unique_name)
++
++
++def prepare_qwen4_exp_lm_head_nz(model: torch.nn.Module) -> bool:
++    """Convert untied unquantized BF16/FP16 ParallelLMHead weight in-place to FRACTAL_NZ."""
++    if not use_qwen4exp_lmhead_nz():
++        return False
++    config = getattr(model, "config", None)
++    text_cfg = getattr(config, "text_config", config)
++    if bool(getattr(config, "tie_word_embeddings", False)) or bool(getattr(text_cfg, "tie_word_embeddings", False)):
++        return False
++    lm_head = getattr(model, "lm_head", None)
++    inner_model = getattr(model, "model", None)
++    embed_tokens = getattr(inner_model, "embed_tokens", None)
++    if not isinstance(lm_head, ParallelLMHead):
++        return False
++    if lm_head is embed_tokens:
++        return False
++    quant_method = getattr(lm_head, "quant_method", None)
++    if not isinstance(quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):
++        return False
++    weight = getattr(lm_head, "weight", None)
++    if (
++        not isinstance(weight, torch.Tensor)
++        or weight.device.type != "npu"
++        or weight.dtype not in (torch.bfloat16, torch.float16)
++        or weight.ndim != 2
++        or any(dim <= 0 or dim % 16 != 0 for dim in weight.shape)
++    ):
++        return False
++    embed_weight = getattr(embed_tokens, "weight", None)
++    if (
++        isinstance(embed_weight, torch.Tensor)
++        and embed_weight.numel() > 0
++        and embed_weight.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
++    ):
++        return False
++
++    import torch_npu
++
++    if torch_npu.get_npu_format(weight.data) == ACL_FORMAT_FRACTAL_NZ:
++        return False
++    try:
++        nz_weight = maybe_trans_nz(weight.detach().contiguous())
++    except RuntimeError as exc:
++        logger.warning_once("Qwen4Exp lm_head FRACTAL_NZ conversion skipped: %s", exc)
++        return False
++    if torch_npu.get_npu_format(nz_weight) != ACL_FORMAT_FRACTAL_NZ:
++        return False
++    # Keep the parameter identity and any weight-loader attributes.
++    weight.data = nz_weight
++    return True
++
++
+ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
+     # Choose the backend before PLE allocates its host table and registers
+     # the layer in the static forward context.
+@@ -149,6 +265,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        self._fuse_vocab_embedding = vllm_config.lora_config is None and use_fused_mtp_entry()
+         parallel = vllm_config.parallel_config
+         use_pcp = parallel.prefill_context_parallel_size > 1
+         head_parallel_group = None
+@@ -180,6 +297,16 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+             if hasattr(layer, "linear_attn"):
+                 layer.linear_attn.use_contiguous_conv_indices = True
+                 layer.linear_attn.use_packed_gdn = True
++        self._mtp_buffer_name: str | None = None
++        _comp_mode = getattr(vllm_config.compilation_config, "mode", None)
++        _is_mode_none = getattr(_comp_mode, "value", _comp_mode) == 0
++        if getattr(self, "_mtp_hidden_buffer", None) is not None and use_fast_mtp_hidden_buffer() and _is_mode_none:
++            name = maybe_prefix(prefix, "mtp_hidden_buffer")
++            context = vllm_config.compilation_config.static_forward_context
++            if name in context:
++                raise ValueError(f"Duplicate MTP hidden buffer: {name}")
++            context[name] = self
++            self._mtp_buffer_name = name
+         if use_pcp:
+             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
+ 
+@@ -207,6 +334,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+         fuse_gdn_input_projections(self)
+         prepare_model_textgr_weights(self)
+ 
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        if self._fuse_vocab_embedding:
++            output = try_fused_vocab_embedding(self.embed_tokens, input_ids)
++            if output is not None:
++                return output
++        return super().embed_input_ids(input_ids)
++
+     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
+         if not recurse or not self._share_qsa_topk_buffers:
+             return super()._apply(fn, recurse=recurse)
+@@ -242,7 +376,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+-        """Reuse the upstream forward except for DFlash2 auxiliary capture."""
++        """Reuse the upstream forward unless DFlash2 or MTP needs intermediate HC states."""
+         pp_group = get_pp_group()
+         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
+             hidden_states = intermediate_tensors["hidden_states"]
+@@ -251,10 +385,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
+                 )
+ 
+-        if self.aux_hidden_state_layers:
+-            # Upstream does not expose completed decoder-layer HC states. Only
+-            # DFlash2 uses the local loop that captures and returns them.
+-            output = self._forward_with_dflash2_aux(
++        if self.aux_hidden_state_layers or self._mtp_buffer_name is not None:
++            output = self._forward_with_hc_outputs(
+                 input_ids,
+                 positions,
+                 intermediate_tensors=intermediate_tensors,
+@@ -276,7 +408,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+             output = IntermediateTensors({**output.tensors, "hidden_states": hidden_states[: positions.shape[-1]]})
+         return output
+ 
+-    def _forward_with_dflash2_aux(
++    def _forward_with_hc_outputs(
+         self,
+         input_ids: torch.Tensor | None,
+         positions: torch.Tensor,
+@@ -285,6 +417,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+         query_start_loc: torch.Tensor | None = None,
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
++        **_kwargs: object,
+     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+@@ -380,8 +513,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+                 aux_hidden_states = list(gathered[offset:])
+             else:
+                 sample_hidden_states = upstream_model.sp_all_gather(sample_hidden_states)[:full_num_tokens]
+-            sample_hidden_states = sample_hidden_states.contiguous()
+-        if self._mtp_hidden_buffer is not None:
++            if self._mtp_buffer_name is None:
++                sample_hidden_states = sample_hidden_states.contiguous()
++        if self._mtp_buffer_name is not None:
++            sample_hidden_states = torch.ops.vllm.qwen4_exp_record_mtp_hidden(
++                sample_hidden_states, multi_hidden, self._mtp_buffer_name
++            )
++        elif self._mtp_hidden_buffer is not None:
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+         if aux_hidden_states:
+@@ -407,6 +545,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
+         if parent_hook is not None:
+             parent_hook()
+         prepare_model_textgr_weights(self)
++        prepare_qwen4_exp_lm_head_nz(self)
+ 
+     @classmethod
+     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+@@ -472,6 +611,9 @@ class AscendQwen4ExpForConditionalGeneration(
+         if parent_hook is not None:
+             parent_hook()
+         prepare_model_textgr_weights(self)
++        language_model = getattr(self, "language_model", None)
++        if language_model is not None:
++            prepare_qwen4_exp_lm_head_nz(language_model)
+ 
+     @classmethod
+     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+@@ -496,4 +638,5 @@ __all__ = [
+     "AscendQwen4ExpForCausalLM",
+     "AscendQwen4ExpForConditionalGeneration",
+     "AscendQwen4ExpModel",
++    "prepare_qwen4_exp_lm_head_nz",
+ ]
+diff --git a/vllm_ascend/models/qwen4_exp/model_state.py b/vllm_ascend/models/qwen4_exp/model_state.py
+index dbad8cb29..f38c8b671 100644
+--- a/vllm_ascend/models/qwen4_exp/model_state.py
++++ b/vllm_ascend/models/qwen4_exp/model_state.py
+@@ -27,7 +27,9 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.worker.gpu.block_table import BlockTables
+ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+ 
++from vllm_ascend.models.qwen4_exp import capabilities
+ from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
++from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
+ from vllm_ascend.models.qwen4_exp.input_adapter import (
+     Qwen4ExpPreparedInputAdapter,
+ )
+@@ -151,11 +153,25 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
+         return True
+ 
+     def _prepare_ngram_context(self, input_batch, req_states):
+-        use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
++        is_dummy = getattr(input_batch, "is_dummy", False)
++        use_pcp = not is_dummy and input_batch.pcp is not None
+         num_reqs = input_batch.num_reqs
+         context = self.ngram_context
+         if use_pcp:
+             context = context[: input_batch.num_reqs_after_padding]
++
++        if not is_dummy and context.device.type == "npu" and capabilities.use_fused_step_metadata():
++            return qsa_metadata.prepare_ple_ngram_context_ascend(
++                context,
++                input_batch.idx_mapping,
++                req_states.all_token_ids.gpu,
++                num_reqs=num_reqs,
++                eos_token_id=self.ngram_eos_token_id,
++                num_computed_tokens=None if use_pcp else req_states.num_computed_tokens.gpu,
++                seq_lens=input_batch.seq_lens if use_pcp else None,
++                query_start_loc=input_batch.query_start_loc if use_pcp else None,
++            )
++
+         context.fill_(self.ngram_eos_token_id)
+         if num_reqs == 0:
+             return context
+diff --git a/vllm_ascend/models/qwen4_exp/mtp.py b/vllm_ascend/models/qwen4_exp/mtp.py
+index feecea469..e5a6a6917 100644
+--- a/vllm_ascend/models/qwen4_exp/mtp.py
++++ b/vllm_ascend/models/qwen4_exp/mtp.py
+@@ -24,16 +24,23 @@ import torch
+ from vllm.config import VllmConfig
+ from vllm.logger import init_logger
+ from vllm.model_executor.models.interfaces import LocalArgmaxMixin
+-from vllm.distributed import get_pp_group
++import torch.distributed as dist
++import torch.nn.functional as F
++from vllm.distributed import get_pp_group, get_tp_group, tensor_model_parallel_all_gather
+ from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
+ from vllm.sequence import IntermediateTensors
+ from vllm.transformers_utils.config import iter_rope_parameters
++from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+ 
+ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+ 
+ # Import the target wrapper first so the upstream decoder resolves Ascend QSA
+ # and HyperConnection components before the MTP module is initialized.
+-from .model import filter_skipped_qsa_scales
++from vllm_ascend.ops.triton.qwen4_exp import mtp_sampling as _mtp_sampling  # noqa: F401
++from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
++from .capabilities import use_fused_mtp_entry, use_mtp_local_argmax
++from .model import filter_skipped_qsa_scales, prepare_qwen4_exp_lm_head_nz, try_fused_vocab_embedding
+ from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
+ 
+ logger = init_logger(__name__)
+@@ -41,6 +48,41 @@ logger = init_logger(__name__)
+ _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
+ 
+ 
++def _mtp_entry_all_to_all_comm(recv_buf: torch.Tensor, send_buf: torch.Tensor) -> None:
++    dist.all_to_all_single(recv_buf, send_buf, group=get_tp_group().device_group)
++
++
++def _mtp_entry_all_to_all_impl(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
++    num_tokens, hc_count, local_hidden = local_combined.shape
++    if num_tokens == 0:
++        return local_combined.new_empty((0, hc_count * tp_size * local_hidden))
++    sp_pad = (-num_tokens) % tp_size
++    if sp_pad:
++        local_combined = F.pad(local_combined, (0, 0, 0, 0, 0, sp_pad))
++    chunk = (num_tokens + sp_pad) // tp_size
++    send_buf = local_combined.contiguous().view(tp_size, chunk, hc_count, local_hidden)
++    recv_buf = torch.empty_like(send_buf)
++    _mtp_entry_all_to_all_comm(recv_buf, send_buf)
++    return recv_buf.permute(1, 2, 0, 3).reshape(chunk, hc_count * tp_size * local_hidden)
++
++
++def _mtp_entry_all_to_all_fake(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
++    num_tokens, hc_count, local_hidden = local_combined.shape
++    return torch.empty(
++        ((num_tokens + tp_size - 1) // tp_size, hc_count * tp_size * local_hidden),
++        dtype=local_combined.dtype,
++        device=local_combined.device,
++    )
++
++
++direct_register_custom_op(
++    op_name="ascend_qwen4_exp_mtp_entry_all_to_all",
++    op_func=_mtp_entry_all_to_all_impl,
++    fake_impl=_mtp_entry_all_to_all_fake,
++    mutates_args=[],
++)
++
++
+ def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
+     """Size Qwen4Exp's MTP RoPE cache for the target position space."""
+     speculative_config = vllm_config.speculative_config
+@@ -173,6 +215,53 @@ upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
+ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
+     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
+ 
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__(vllm_config=vllm_config, prefix=prefix)
++        # Direct quant_method.apply bypasses LoRA linear wrappers.
++        self._fuse_mtp_entry = vllm_config.lora_config is None and use_fused_mtp_entry()
++
++    def _can_fuse_entry_projections(self) -> bool:
++        if not self._fuse_mtp_entry:
++            return False
++        tp_size = getattr(self.fc_embedding, "tp_size", 1)
++        return tp_size > 1 and all(
++            getattr(layer, "tp_size", 1) == tp_size
++            and getattr(layer, "gather_output", False)
++            and getattr(layer, "bias", None) is None
++            and getattr(layer, "custom_op", None) is None
++            and getattr(layer, "quant_method", None) is not None
++            for layer in (self.fc_embedding, self.fc_hidden)
++        )
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        if self._fuse_mtp_entry:
++            output = try_fused_vocab_embedding(self.embed_tokens, input_ids)
++            if output is not None:
++                return output
++        return super().embed_input_ids(input_ids)
++
++    def _forward_entry_projections(self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
++        """Project full-token inputs and return the layout required by the HC layer."""
++        fused = self._can_fuse_entry_projections()
++        num_tokens = hidden_states.shape[0]
++        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
++        hidden_states = self.pre_fc_norm_hidden(hidden_states.reshape(num_tokens, self.hc_count * self.hidden_size))
++        hidden_states = hidden_states.reshape(-1, self.hidden_size)
++        if fused:
++            # Add matching columns on each rank before communicating the result.
++            emb = self.fc_embedding.quant_method.apply(self.fc_embedding, inputs_embeds, bias=None)
++            hidden = self.fc_hidden.quant_method.apply(self.fc_hidden, hidden_states, bias=None)
++        else:
++            emb = self.fc_embedding(inputs_embeds)
++            hidden = self.fc_hidden(hidden_states)
++        combined = emb.unsqueeze(1) + hidden.view(num_tokens, self.hc_count, emb.shape[-1])
++        if fused:
++            if self.use_hc_sequence_parallel and getattr(get_tp_group(), "device_group", None) is not None:
++                return torch.ops.vllm.ascend_qwen4_exp_mtp_entry_all_to_all(combined, self.fc_embedding.tp_size)
++            combined = tensor_model_parallel_all_gather(combined, dim=-1)
++        hidden_states = combined.flatten(-2)
++        return sp_shard(hidden_states) if self.use_hc_sequence_parallel else hidden_states
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
+ 
+@@ -185,7 +274,6 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
+         inputs_embeds: torch.Tensor | None = None,
+         spec_step_idx: int = 0,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
+-        hc_count = self.hc_count
+         hidden_size = self.hidden_size
+         # The draft is text-only; M-RoPE rows are identical for text tokens.
+         if positions.ndim > 1:
+@@ -200,26 +288,14 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
+             if inputs_embeds is None:
+                 assert input_ids is not None
+                 inputs_embeds = self.embed_input_ids(input_ids)
+-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+-            inputs_embeds = self.fc_embedding(inputs_embeds)
+-
+-            num_tokens = hidden_states.shape[0]
+-            hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
+-            hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(num_tokens, hc_count, hidden_size)
+-            hidden_states = self.fc_hidden(hidden_states.reshape(-1, hidden_size)).view(
+-                num_tokens, hc_count, hidden_size
+-            )
+-            hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states
+-            hidden_states = hidden_states.flatten(-2)
++            hidden_states = self._forward_entry_projections(inputs_embeds, hidden_states)
+         else:
+             hidden_states = intermediate_tensors["hidden_states"]
++            if self.use_hc_sequence_parallel:
++                hidden_states = sp_shard(hidden_states)
+ 
+         current_step_idx = spec_step_idx % self.num_mtp_layers
+         layer = self.layers[current_step_idx]
+-        # Match the upstream transport contract: the drafter boundary is
+-        # full-token, and HC SP owns the local shard independently of MoE SP.
+-        if self.use_hc_sequence_parallel:
+-            hidden_states = sp_shard(hidden_states)
+         hidden_states, block_output, injection = layer(
+             hidden_states=hidden_states,
+             prev_block_output=None,
+diff --git a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
+index 546173213..dccbf1349 100644
+--- a/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
+ from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
+ from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
+ from vllm.platforms import current_platform
++from vllm.triton_utils import HAS_TRITON
+ from vllm.utils.torch_utils import (
+     LayerNameType,
+     _encode_layer_name,
+@@ -77,6 +78,7 @@ except ModuleNotFoundError as exc:
+ 
+ from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
+ from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
++from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
+ 
+ try:
+     _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
+@@ -116,7 +118,7 @@ from .c8_formats import (
+     validate_qsa_format_hardware_support,
+ )
+ from .cache_config import is_qsa_hisparse_enabled
+-from .capabilities import use_qsa_hotpath
++from .capabilities import use_fused_step_metadata, use_qsa_hotpath
+ from .gbsa import (
+     C8_PROBABILITY_QUANT_SCALE,
+     GBSA_COMPRESS_RATIO,
+@@ -1904,7 +1906,19 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
+ 
+ QSAIndexerBackend.uses_descriptor_cache_view = True
+ QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
+-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
++def _build_qsa_indexer_metadata(common, *buffers, **kwargs):
++    owners = buffers[0] if buffers else kwargs.get("token_to_req_buffer")
++    if (
++        owners is not None
++        and owners.device.type == "npu"
++        and HAS_TRITON
++        and use_fused_step_metadata()
++    ):
++        return qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs)
++    return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
++
++
++qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
+ 
+ 
+ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
+diff --git a/vllm_ascend/ops/triton/README.md b/vllm_ascend/ops/triton/README.md
+index d8df8c160..ab6ebf211 100644
+--- a/vllm_ascend/ops/triton/README.md
++++ b/vllm_ascend/ops/triton/README.md
+@@ -182,6 +182,8 @@ calls shared normalization, activation and attention-gate operators directly.
+ | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
+ | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
+ | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
++| [qwen4_exp/mtp_embedding.py](qwen4_exp/mtp_embedding.py) | [Qwen4Exp vocab-parallel lookup](docs/qwen4_exp_mtp_vocab.md) |
++| [qwen4_exp/mtp_sampling.py](qwen4_exp/mtp_sampling.py) | [Qwen4Exp TP argmax packing and reduction](docs/qwen4_exp_mtp_vocab.md) |
+ | [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |
+ | [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |
+ | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/mtp_embedding.py b/vllm_ascend/ops/triton/qwen4_exp/mtp_embedding.py
+new file mode 100644
+index 000000000..a20782042
+--- /dev/null
++++ b/vllm_ascend/ops/triton/qwen4_exp/mtp_embedding.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Fused vocab-parallel embedding lookup for Qwen4Exp MTP on Ascend."""
++
++from __future__ import annotations
++
++import torch
++import torch.nn.functional as F
++from vllm.triton_utils import HAS_TRITON, tl, triton
++from vllm.utils.math_utils import cdiv
++from vllm.utils.torch_utils import direct_register_custom_op
++
++
++@triton.jit(do_not_specialize=["num_tokens", "org_vocab_start", "org_vocab_end"])
++def _vocab_parallel_embedding_lookup_kernel(
++    input_ids_ptr,
++    weight_ptr,
++    out_ptr,
++    weight_stride_0,
++    weight_stride_1,
++    out_stride_0,
++    out_stride_1,
++    num_tokens,
++    hidden_size,
++    org_vocab_start,
++    org_vocab_end,
++    BLOCK_D: tl.constexpr,
++):
++    row = tl.program_id(0)
++    col_block = tl.program_id(1)
++    if row >= num_tokens:
++        return
++
++    token_id = tl.load(input_ids_ptr + row).to(tl.int64)
++    in_range = (token_id >= org_vocab_start) & (token_id < org_vocab_end)
++    local_id = tl.where(in_range, token_id - org_vocab_start, 0)
++
++    cols = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
++    col_mask = cols < hidden_size
++    vals = tl.load(
++        weight_ptr + local_id * weight_stride_0 + cols.to(tl.int64) * weight_stride_1,
++        mask=in_range & col_mask,
++        other=0.0,
++    )
++    tl.store(
++        out_ptr + row.to(tl.int64) * out_stride_0 + cols.to(tl.int64) * out_stride_1,
++        vals,
++        mask=col_mask,
++    )
++
++
++def vocab_parallel_embedding_lookup(
++    input_ids: torch.Tensor,
++    weight: torch.Tensor,
++    org_vocab_start: int,
++    org_vocab_end: int,
++) -> torch.Tensor:
++    """Fuse vocab-range masking, index offset, embedding gather, and zero-fill.
++
++    Equivalent to ``VocabParallelEmbedding._forward_standard`` prior to the
++    TP all-reduce when ``added_vocab_start_index == added_vocab_end_index``.
++    """
++    orig_shape = input_ids.shape
++    flat_ids = input_ids.reshape(-1).contiguous()
++    num_tokens = flat_ids.shape[0]
++    hidden_size = weight.shape[1]
++    out = torch.empty((num_tokens, hidden_size), dtype=weight.dtype, device=weight.device)
++    if num_tokens == 0:
++        return out.view(*orig_shape, hidden_size)
++
++    if weight.device.type == "npu" and HAS_TRITON:
++        block_d = 512 if hidden_size >= 512 else 128
++        grid = (num_tokens, cdiv(hidden_size, block_d))
++        _vocab_parallel_embedding_lookup_kernel[grid](
++            flat_ids,
++            weight,
++            out,
++            weight.stride(0),
++            weight.stride(1),
++            out.stride(0),
++            out.stride(1),
++            num_tokens,
++            hidden_size,
++            int(org_vocab_start),
++            int(org_vocab_end),
++            BLOCK_D=block_d,
++            num_warps=1,
++        )
++        return out.view(*orig_shape, hidden_size)
++
++    ids_i64 = flat_ids.to(torch.int64)
++    in_range = (ids_i64 >= int(org_vocab_start)) & (ids_i64 < int(org_vocab_end))
++    local_ids = torch.where(in_range, ids_i64 - int(org_vocab_start), torch.zeros_like(ids_i64))
++    gathered = F.embedding(local_ids, weight)
++    gathered.masked_fill_(~in_range.unsqueeze(-1), 0)
++    return gathered.view(*orig_shape, hidden_size)
++
++
++def _vocab_parallel_embedding_lookup_fake(
++    input_ids: torch.Tensor,
++    weight: torch.Tensor,
++    org_vocab_start: int,
++    org_vocab_end: int,
++) -> torch.Tensor:
++    del org_vocab_start, org_vocab_end
++    return torch.empty((*input_ids.shape, weight.shape[1]), dtype=weight.dtype, device=weight.device)
++
++
++direct_register_custom_op(
++    op_name="ascend_qwen4_exp_vocab_parallel_embedding",
++    op_func=vocab_parallel_embedding_lookup,
++    fake_impl=_vocab_parallel_embedding_lookup_fake,
++    mutates_args=[],
++)
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/mtp_sampling.py b/vllm_ascend/ops/triton/qwen4_exp/mtp_sampling.py
+new file mode 100644
+index 000000000..e6dda9d67
+--- /dev/null
++++ b/vllm_ascend/ops/triton/qwen4_exp/mtp_sampling.py
+@@ -0,0 +1,151 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Fused local-argmax pair packing and dim=0 TP reduction for MTP draft sampling."""
++
++from __future__ import annotations
++
++import torch
++from vllm.triton_utils import HAS_TRITON, tl, triton
++from vllm.utils.math_utils import cdiv
++from vllm.utils.torch_utils import direct_register_custom_op
++
++
++def _float32_to_ordered_int32_torch(vals: torch.Tensor) -> torch.Tensor:
++    """Encode greedy_argmax scores using Ascend's signed-zero ordering."""
++    vals = vals.masked_fill(vals.isnan(), -torch.inf)
++    bits = vals.to(torch.float32).contiguous().view(torch.int32)
++    return torch.where(bits < 0, torch.bitwise_xor(bits, 0x7FFFFFFF), bits)
++
++
++@triton.jit(do_not_specialize=["rows", "vocab_start"])
++def _pack_local_argmax_pair_kernel(
++    logits_ptr,
++    indices_ptr,
++    out_pair_ptr,
++    logits_stride_0,
++    logits_stride_1,
++    rows,
++    vocab_start,
++    BLOCK_M: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    row = pid * BLOCK_M + tl.arange(0, BLOCK_M)
++    mask = row < rows
++    local_idx = tl.load(indices_ptr + row, mask=mask, other=0).to(tl.int32)
++    offset = row.to(tl.int64) * logits_stride_0 + local_idx.to(tl.int64) * logits_stride_1
++    val = tl.load(logits_ptr + offset, mask=mask, other=0.0).to(tl.float32)
++    # greedy_argmax masks NaNs without changing logits. On a shard containing
++    # only NaNs and -inf the selected original value can still be NaN.
++    val = tl.where(val != val, float("-inf"), val)
++    bits = val.to(tl.int32, bitcast=True)
++    # Ascend ArgMax ranks +0.0 ahead of -0.0. Equal keys keep the first shard.
++    ordered_key = tl.where(bits < 0, bits ^ 2147483647, bits)
++    global_idx = local_idx + vocab_start
++    tl.store(out_pair_ptr + row * 2, ordered_key, mask=mask)
++    tl.store(out_pair_ptr + row * 2 + 1, global_idx, mask=mask)
++
++
++@triton.jit(do_not_specialize=["rows"])
++def _reduce_tp_argmax_pairs_kernel(
++    gathered_pair_ptr,
++    out_ids_ptr,
++    rows,
++    TP_SIZE: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    row = pid * BLOCK_M + tl.arange(0, BLOCK_M)
++    mask = row < rows
++    best_key = tl.load(gathered_pair_ptr + row * 2, mask=mask, other=0)
++    best_id = tl.load(gathered_pair_ptr + row * 2 + 1, mask=mask, other=0).to(tl.int64)
++    for r in tl.static_range(1, TP_SIZE):
++        base = (r * rows + row) * 2
++        cand_key = tl.load(gathered_pair_ptr + base, mask=mask, other=0)
++        cand_id = tl.load(gathered_pair_ptr + base + 1, mask=mask, other=0).to(tl.int64)
++        better = cand_key > best_key
++        best_key = tl.where(better, cand_key, best_key)
++        best_id = tl.where(better, cand_id, best_id)
++    tl.store(out_ids_ptr + row, best_id, mask=mask)
++
++
++def pack_local_argmax_pair(
++    logits: torch.Tensor,
++    local_max_indices: torch.Tensor,
++    vocab_start: int,
++) -> torch.Tensor:
++    """Pack per-row (ordered_logit_key_i32, global_token_id_i32) into [rows, 2] int32."""
++    rows = logits.shape[0]
++    out_pair = torch.empty((rows, 2), dtype=torch.int32, device=logits.device)
++    if rows == 0:
++        return out_pair
++    if logits.device.type == "npu" and HAS_TRITON:
++        block_m = 16
++        _pack_local_argmax_pair_kernel[(cdiv(rows, block_m),)](
++            logits,
++            local_max_indices,
++            out_pair,
++            logits.stride(0),
++            logits.stride(1),
++            rows,
++            int(vocab_start),
++            BLOCK_M=block_m,
++            num_warps=1,
++        )
++        return out_pair
++
++    indices = local_max_indices.to(torch.int64)
++    vals = logits.gather(1, indices[:, None]).squeeze(1)
++    out_pair[:, 0] = _float32_to_ordered_int32_torch(vals)
++    out_pair[:, 1] = indices.to(torch.int32) + vocab_start
++    return out_pair
++
++
++def _pack_local_argmax_pair_fake(
++    logits: torch.Tensor,
++    local_max_indices: torch.Tensor,
++    vocab_start: int,
++) -> torch.Tensor:
++    del local_max_indices, vocab_start
++    return torch.empty((logits.shape[0], 2), dtype=torch.int32, device=logits.device)
++
++
++def reduce_tp_argmax_pairs(gathered_pair: torch.Tensor, tp_size: int) -> torch.Tensor:
++    """Reduce dim=0 gathered [tp_size * rows, 2] int32 pairs to [rows] int64 token IDs."""
++    rows = gathered_pair.shape[0] // tp_size
++    if rows == 0:
++        return gathered_pair.new_empty((0,), dtype=torch.int64)
++    if gathered_pair.device.type == "npu" and HAS_TRITON and gathered_pair.is_contiguous():
++        out_ids = gathered_pair.new_empty((rows,), dtype=torch.int64)
++        block_m = 16
++        _reduce_tp_argmax_pairs_kernel[(cdiv(rows, block_m),)](
++            gathered_pair,
++            out_ids,
++            rows,
++            TP_SIZE=tp_size,
++            BLOCK_M=block_m,
++            num_warps=1,
++        )
++        return out_ids
++
++    keys, ids = gathered_pair.reshape(tp_size, rows, 2).unbind(dim=-1)
++    best_rank = keys.argmax(dim=0, keepdim=True)
++    return ids.gather(0, best_rank).squeeze(0).to(torch.int64)
++
++
++def _reduce_tp_argmax_pairs_fake(gathered_pair: torch.Tensor, tp_size: int) -> torch.Tensor:
++    rows = gathered_pair.shape[0] // int(tp_size)
++    return torch.empty((rows,), dtype=torch.int64, device=gathered_pair.device)
++
++
++direct_register_custom_op(
++    op_name="ascend_pack_local_argmax_pair",
++    op_func=pack_local_argmax_pair,
++    fake_impl=_pack_local_argmax_pair_fake,
++    mutates_args=[],
++)
++
++direct_register_custom_op(
++    op_name="ascend_reduce_tp_argmax_pairs",
++    op_func=reduce_tp_argmax_pairs,
++    fake_impl=_reduce_tp_argmax_pairs_fake,
++    mutates_args=[],
++)
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/qsa_metadata.py b/vllm_ascend/ops/triton/qwen4_exp/qsa_metadata.py
+new file mode 100644
+index 000000000..92cb4c82e
+--- /dev/null
++++ b/vllm_ascend/ops/triton/qwen4_exp/qsa_metadata.py
+@@ -0,0 +1,452 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Ascend-native Triton metadata builders for Qwen4Exp QSA, GBSA, and PLE."""
++
++from __future__ import annotations
++
++import torch
++from vllm.triton_utils import HAS_TRITON, tl, triton
++from vllm.utils.math_utils import cdiv
++from vllm.v1.attention.backend import CommonAttentionMetadata
++from vllm.v1.attention.backends.utils import PAD_SLOT_ID
++
++
++@triton.jit(
++    do_not_specialize=[
++        "num_reqs",
++        "num_mapped_tokens",
++        "num_tokens",
++        "num_search_steps",
++    ]
++)
++def _build_qsa_token_metadata_kernel(
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    common_slot_mapping_ptr,
++    block_table_ptr,
++    token_to_req_ptr,
++    logical_positions_ptr,
++    visible_blocks_ptr,
++    slot_mapping_ptr,
++    block_table_stride_0: tl.constexpr,
++    block_table_stride_1: tl.constexpr,
++    num_reqs,
++    num_mapped_tokens,
++    num_tokens,
++    num_search_steps,
++    storage_block_size: tl.constexpr,
++    compress_ratio: tl.constexpr,
++    circular_buffer_size: tl.constexpr,
++    num_block_table_columns: tl.constexpr,
++    pad_slot: tl.constexpr,
++    TOKEN_BLOCK_SIZE: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
++    store_mask = token_idx < num_tokens
++    mapped = (token_idx < num_mapped_tokens) & (num_mapped_tokens > 0)
++    # Find the request that owns each token by searching the sorted query boundaries.
++    search_token_idx = tl.minimum(token_idx, tl.maximum(num_mapped_tokens - 1, 0))
++    request_idx = tl.zeros((TOKEN_BLOCK_SIZE,), tl.int32)
++    for step in tl.range(0, num_search_steps):
++        candidate = request_idx + (1 << (num_search_steps - step - 1))
++        valid_candidate = candidate < num_reqs
++        candidate_start = tl.load(
++            query_start_loc_ptr + candidate,
++            mask=valid_candidate,
++            other=num_mapped_tokens + 1,
++        )
++        advance = valid_candidate & (candidate_start <= search_token_idx)
++        request_idx = tl.where(advance, candidate, request_idx)
++
++    query_start = tl.load(query_start_loc_ptr + request_idx, mask=mapped, other=0).to(tl.int64)
++    query_end = tl.load(query_start_loc_ptr + request_idx + 1, mask=mapped, other=0).to(tl.int64)
++    seq_len = tl.load(seq_lens_ptr + request_idx, mask=mapped, other=0).to(tl.int64)
++    logical_position = seq_len - (query_end - query_start) + token_idx.to(tl.int64) - query_start
++    logical_position = tl.where(mapped, logical_position, -1)
++
++    tl.store(
++        token_to_req_ptr + token_idx,
++        tl.where(mapped, request_idx, 0),
++        mask=store_mask,
++    )
++    tl.store(
++        logical_positions_ptr + token_idx,
++        logical_position,
++        mask=store_mask,
++    )
++    pos_plus_1 = tl.maximum(logical_position + 1, 0)
++    safe_seq_len = tl.maximum(seq_len, 0)
++    visible_blocks = tl.minimum(
++        pos_plus_1 // compress_ratio,
++        safe_seq_len // compress_ratio,
++    ).to(tl.int32)
++    tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
++
++    if circular_buffer_size > 0:
++        valid = (
++            mapped
++            & (logical_position >= 0)
++            & (token_idx.to(tl.int64) + circular_buffer_size >= query_end)
++            & (num_block_table_columns > 0)
++        )
++        physical_block = tl.load(
++            block_table_ptr + request_idx.to(tl.int64) * block_table_stride_0,
++            mask=valid,
++            other=-1,
++        ).to(tl.int64)
++        valid &= physical_block > 0
++        safe_pos = tl.maximum(logical_position, 0)
++        slot = physical_block * circular_buffer_size + (safe_pos % circular_buffer_size)
++        tl.store(
++            slot_mapping_ptr + token_idx,
++            tl.where(valid, slot, pad_slot),
++            mask=store_mask,
++        )
++    elif compress_ratio != 1:
++        compressed_position = tl.maximum(logical_position, 0) // compress_ratio
++        logical_block = compressed_position // storage_block_size
++        valid = (
++            mapped
++            & (logical_position >= 0)
++            & ((tl.maximum(logical_position, 0) + 1) % compress_ratio == 0)
++            & (logical_block < num_block_table_columns)
++        )
++        physical_block = tl.load(
++            block_table_ptr + request_idx.to(tl.int64) * block_table_stride_0 + logical_block * block_table_stride_1,
++            mask=valid,
++            other=-1,
++        ).to(tl.int64)
++        valid &= physical_block >= 0
++        common_slot = tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1)
++        valid &= common_slot >= 0
++        slot = physical_block * storage_block_size + (compressed_position % storage_block_size)
++        tl.store(
++            slot_mapping_ptr + token_idx,
++            tl.where(valid, slot, pad_slot),
++            mask=store_mask,
++        )
++
++
++@triton.jit(do_not_specialize=["num_reqs"])
++def _build_qsa_k_start_loc_kernel(
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    k_start_loc_ptr,
++    num_reqs,
++    compress_ratio: tl.constexpr,
++    REQUEST_SCAN_SIZE: tl.constexpr,
++):
++    requests = tl.arange(0, REQUEST_SCAN_SIZE)
++    valid = requests < num_reqs
++    q_start = tl.load(query_start_loc_ptr + requests, mask=valid, other=0).to(tl.int32)
++    q_end = tl.load(query_start_loc_ptr + requests + 1, mask=valid, other=0).to(tl.int32)
++    seq_len = tl.load(seq_lens_ptr + requests, mask=valid, other=0).to(tl.int32)
++    q_len = q_end - q_start
++    # FULL graph padding can have q_len > seq_len. Rewrite floor(s/r) - floor((s-q)/r)
++    # so Triton's truncating division only sees a nonnegative numerator.
++    tail = seq_len % compress_ratio
++    num_groups = (q_len + compress_ratio - 1 - tail) // compress_ratio
++    work_counts = tl.where(valid & (q_len > 0), tl.maximum(num_groups, 1), 0)
++    work_ends = tl.cumsum(work_counts, axis=0)
++    tl.store(k_start_loc_ptr, 0)
++    tl.store(k_start_loc_ptr + 1 + requests, work_ends, mask=valid)
++
++
++@triton.jit(do_not_specialize=["num_reqs", "max_num_work", "work_search_steps"])
++def _build_qsa_k_work_metadata_kernel(
++    k_start_loc_ptr,
++    k_work_metadata_ptr,
++    num_reqs,
++    max_num_work,
++    work_search_steps,
++    WORK_BLOCK_SIZE: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    work = pid * WORK_BLOCK_SIZE + tl.arange(0, WORK_BLOCK_SIZE)
++    in_bounds = work < max_num_work
++    total_work = tl.load(k_start_loc_ptr + num_reqs)
++    active = in_bounds & (work < total_work)
++    request = tl.zeros((WORK_BLOCK_SIZE,), dtype=tl.int32)
++    # Binary search on k_start_loc in GM/UB via tl.load (avoids tl.gather miscompilation on Triton-Ascend).
++    for step_idx in tl.range(0, work_search_steps):
++        step = 1 << (work_search_steps - step_idx - 1)
++        candidate = request + step
++        valid_candidate = candidate < num_reqs
++        candidate_start = tl.load(
++            k_start_loc_ptr + candidate,
++            mask=valid_candidate,
++            other=total_work + 1,
++        )
++        advance = active & valid_candidate & (candidate_start <= work)
++        request = tl.where(advance, candidate, request)
++
++    owner_start = tl.load(k_start_loc_ptr + request, mask=active, other=0)
++    work_in_request = work - owner_start
++    tl.store(
++        k_work_metadata_ptr + work * 2,
++        tl.where(active, request, -1),
++        mask=in_bounds,
++    )
++    tl.store(
++        k_work_metadata_ptr + work * 2 + 1,
++        tl.where(active, work_in_request, -1),
++        mask=in_bounds,
++    )
++
++
++def build_qsa_metadata_ascend(
++    common_attn_metadata: CommonAttentionMetadata,
++    token_to_req_buffer: torch.Tensor,
++    logical_positions_buffer: torch.Tensor,
++    visible_blocks_buffer: torch.Tensor,
++    slot_mapping_buffer: torch.Tensor,
++    *,
++    storage_block_size: int,
++    compress_ratio: int,
++    circular_buffer_size: int = 0,
++    k_work_metadata_buffer: torch.Tensor | None = None,
++    request_capacity: int | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Build QSA indexer metadata on Ascend AIV without AICPU SearchSorted/MaskedFill."""
++    device = token_to_req_buffer.device
++    num_tokens = common_attn_metadata.num_actual_tokens
++    num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
++    token_to_req = token_to_req_buffer[:num_tokens]
++    logical_positions = logical_positions_buffer[:num_tokens]
++    visible_blocks = visible_blocks_buffer[:num_tokens]
++    slot_mapping = slot_mapping_buffer[:num_tokens]
++    num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
++    assert num_reqs > 0
++    num_search_steps = max(1, (num_reqs - 1).bit_length())
++
++    if num_tokens > 0:
++        block_table = common_attn_metadata.block_table_tensor
++        token_block_size = 4 if num_tokens <= 128 else (16 if num_tokens <= 1024 else 128)
++        _build_qsa_token_metadata_kernel[(cdiv(num_tokens, token_block_size),)](
++            common_attn_metadata.query_start_loc,
++            common_attn_metadata.seq_lens,
++            common_attn_metadata.slot_mapping,
++            block_table,
++            token_to_req,
++            logical_positions,
++            visible_blocks,
++            slot_mapping,
++            block_table.stride(0),
++            block_table.stride(1),
++            num_reqs=num_reqs,
++            num_mapped_tokens=num_mapped_tokens,
++            num_tokens=num_tokens,
++            num_search_steps=num_search_steps,
++            storage_block_size=storage_block_size,
++            compress_ratio=compress_ratio,
++            circular_buffer_size=circular_buffer_size,
++            num_block_table_columns=block_table.shape[1],
++            pad_slot=PAD_SLOT_ID,
++            TOKEN_BLOCK_SIZE=token_block_size,
++            num_warps=1,
++        )
++        if common_attn_metadata._token_to_req_indices_cache is None and num_tokens >= num_mapped_tokens:
++            common_attn_metadata._token_to_req_indices_cache = token_to_req
++
++    if circular_buffer_size == 0 and compress_ratio == 1:
++        slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
++
++    if k_work_metadata_buffer is not None and k_work_metadata_buffer.shape[0] > 0:
++        cap = max(request_capacity or num_reqs, num_reqs)
++        request_scan_size = max(16, triton.next_power_of_2(cap))
++        # The two kernels share these offsets only within this stream and invocation.
++        k_start_loc = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
++        _build_qsa_k_start_loc_kernel[(1,)](
++            common_attn_metadata.query_start_loc,
++            common_attn_metadata.seq_lens,
++            k_start_loc,
++            num_reqs,
++            compress_ratio=compress_ratio,
++            REQUEST_SCAN_SIZE=request_scan_size,
++            num_warps=1,
++        )
++        max_num_work = k_work_metadata_buffer.shape[0]
++        work_block_size = 8 if max_num_work <= 256 else (32 if max_num_work <= 2048 else 256)
++        _build_qsa_k_work_metadata_kernel[(cdiv(max_num_work, work_block_size),)](
++            k_start_loc,
++            k_work_metadata_buffer,
++            num_reqs,
++            max_num_work,
++            num_search_steps,
++            WORK_BLOCK_SIZE=work_block_size,
++            num_warps=1,
++        )
++
++    return token_to_req, logical_positions, visible_blocks, slot_mapping
++
++
++@triton.jit(do_not_specialize=["num_reqs"])
++def _prepare_ple_ngram_context_kernel(
++    idx_mapping_ptr,
++    num_computed_ptr,
++    seq_lens_ptr,
++    query_start_loc_ptr,
++    all_token_ids_ptr,
++    context_ptr,
++    all_tokens_stride_0,
++    num_reqs,
++    eos_token_id,
++    USE_SEGMENT_STARTS: tl.constexpr,
++    CONTEXT_LEN: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    row = tl.program_id(0)
++    cols = tl.arange(0, BLOCK_C)
++    col_mask = cols < CONTEXT_LEN
++    out_ptr = context_ptr + row * CONTEXT_LEN + cols
++    if row >= num_reqs:
++        tl.store(out_ptr, eos_token_id, mask=col_mask)
++        return
++    req = tl.load(idx_mapping_ptr + row).to(tl.int64)
++    if USE_SEGMENT_STARTS:
++        seq_len = tl.load(seq_lens_ptr + row).to(tl.int64)
++        q_start = tl.load(query_start_loc_ptr + row).to(tl.int64)
++        q_end = tl.load(query_start_loc_ptr + row + 1).to(tl.int64)
++        start = seq_len - (q_end - q_start)
++    else:
++        start = tl.load(num_computed_ptr + req).to(tl.int64)
++    offsets = cols.to(tl.int64) - CONTEXT_LEN
++    token_pos = start + offsets
++    valid = col_mask & (token_pos >= 0)
++    safe_pos = tl.maximum(token_pos, 0)
++    tok = tl.load(
++        all_token_ids_ptr + req * all_tokens_stride_0 + safe_pos,
++        mask=valid,
++        other=eos_token_id,
++    ).to(tl.int32)
++    tl.store(out_ptr, tl.where(valid, tok, eos_token_id), mask=col_mask)
++
++
++def prepare_ple_ngram_context_ascend(
++    context: torch.Tensor,
++    idx_mapping: torch.Tensor,
++    all_token_ids: torch.Tensor,
++    *,
++    num_reqs: int,
++    eos_token_id: int,
++    num_computed_tokens: torch.Tensor | None = None,
++    seq_lens: torch.Tensor | None = None,
++    query_start_loc: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Populate PLE ngram_context without 2D advanced-indexing AICPU fallback."""
++    num_rows, context_len = context.shape
++    if num_rows == 0:
++        return context
++    use_segment_starts = seq_lens is not None and query_start_loc is not None
++    if context.device.type == "npu" and HAS_TRITON:
++        block_c = max(16, triton.next_power_of_2(context_len))
++        _prepare_ple_ngram_context_kernel[(num_rows,)](
++            idx_mapping,
++            num_computed_tokens if num_computed_tokens is not None else idx_mapping,
++            seq_lens if seq_lens is not None else idx_mapping,
++            query_start_loc if query_start_loc is not None else idx_mapping,
++            all_token_ids,
++            context,
++            all_token_ids.stride(0),
++            num_reqs,
++            eos_token_id,
++            USE_SEGMENT_STARTS=use_segment_starts,
++            CONTEXT_LEN=context_len,
++            BLOCK_C=block_c,
++            num_warps=1,
++        )
++        return context
++
++    # CPU / non-Triton exact 1D index_select fallback (also avoids 2D Index).
++    context.fill_(eos_token_id)
++    if num_reqs <= 0:
++        return context
++    reqs = idx_mapping[:num_reqs].to(torch.int64)
++    if use_segment_starts:
++        assert seq_lens is not None and query_start_loc is not None
++        starts = (seq_lens[:num_reqs] - query_start_loc[: num_reqs + 1].diff()).to(torch.int64)
++    else:
++        assert num_computed_tokens is not None
++        starts = num_computed_tokens.index_select(0, reqs).to(torch.int64)
++    offsets = torch.arange(-context_len, 0, dtype=torch.int64, device=context.device)
++    token_indices = starts.unsqueeze(1) + offsets.unsqueeze(0)
++    valid = token_indices >= 0
++    flat_idx = reqs.unsqueeze(1) * all_token_ids.stride(0) + token_indices.clamp_min(0)
++    gathered = all_token_ids.reshape(-1).index_select(0, flat_idx.reshape(-1)).view(num_reqs, context_len)
++    context[:num_reqs].copy_(torch.where(valid, gathered.to(context.dtype), eos_token_id))
++    return context
++
++
++@triton.jit(do_not_specialize=["rows", "requests_count", "max_groups"])
++def _prepare_gbsa_visible_and_counts_kernel(
++    positions_ptr,
++    seq_lens_ptr,
++    token_to_req_ptr,
++    visible_ptr,
++    sparse_count_ptr,
++    position_stride,
++    seq_len_stride,
++    req_stride,
++    rows,
++    requests_count,
++    max_groups,
++    COMPRESS_RATIO: tl.constexpr,
++    KV_HEADS: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offsets < rows
++    req = tl.load(token_to_req_ptr + offsets * req_stride, mask=mask, other=0).to(tl.int64)
++    req = tl.where(req < 0, req + requests_count, req)
++    safe_req = tl.minimum(tl.maximum(req, 0), tl.maximum(requests_count - 1, 0))
++    pos = tl.load(positions_ptr + offsets * position_stride, mask=mask, other=-1).to(tl.int64)
++    seq_len = tl.load(seq_lens_ptr + safe_req * seq_len_stride, mask=mask, other=0).to(tl.int64)
++    vis = tl.minimum(tl.maximum(pos + 1, 0), tl.maximum(seq_len, 0)).to(tl.int32)
++    cnt = tl.minimum(vis // COMPRESS_RATIO, max_groups)
++    tl.store(visible_ptr + offsets, vis, mask=mask)
++    for h in tl.static_range(KV_HEADS):
++        tl.store(sparse_count_ptr + h * rows + offsets, cnt, mask=mask)
++
++
++def prepare_gbsa_visible_and_counts(
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    token_to_req: torch.Tensor,
++    visible_out: torch.Tensor,
++    sparse_count_out: torch.Tensor,
++    *,
++    rows: int,
++    max_groups: int,
++    compress_ratio: int,
++    num_kv_heads: int,
++) -> None:
++    """Compute GBSA visible KV lengths and clamped group counts in one kernel."""
++    if rows <= 0:
++        return
++    if logical_positions.device.type == "npu" and HAS_TRITON:
++        block = 128
++        _prepare_gbsa_visible_and_counts_kernel[(cdiv(rows, block),)](
++            logical_positions,
++            seq_lens,
++            token_to_req,
++            visible_out,
++            sparse_count_out,
++            logical_positions.stride(0),
++            seq_lens.stride(0),
++            token_to_req.stride(0),
++            rows,
++            seq_lens.shape[0],
++            max_groups,
++            COMPRESS_RATIO=compress_ratio,
++            KV_HEADS=num_kv_heads,
++            BLOCK=block,
++            num_warps=1,
++        )
++        return
++
++    req = token_to_req[:rows].to(torch.int64)
++    pos = logical_positions[:rows]
++    vis = torch.minimum(pos.add(1).clamp_min(0), seq_lens[req]).to(torch.int32)
++    cnt = vis.floor_divide(compress_ratio).clamp_max(max_groups)
++    visible_out[:rows].copy_(vis)
++    sparse_count_out[:, :rows].copy_(cnt.unsqueeze(0).expand(num_kv_heads, -1))
+diff --git a/vllm_ascend/worker/v2/spec_decode/mtp/speculator.py b/vllm_ascend/worker/v2/spec_decode/mtp/speculator.py
+index 9ed35cb3a..a525159d8 100644
+--- a/vllm_ascend/worker/v2/spec_decode/mtp/speculator.py
++++ b/vllm_ascend/worker/v2/spec_decode/mtp/speculator.py
+@@ -19,11 +19,24 @@
+ # handling lives in the base, gated by is_mla.
+ from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+ 
++from vllm_ascend.utils import lmhead_tp_enable
+ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
+ 
+ 
+ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
+-    """Ascend MTP speculator (MLA draft). All MLA handling is in the base
+-    (AscendTargetDependentARSpeculator)"""
++    """Enable local greedy reduction for compatible Ascend MTP drafts."""
+ 
+-    pass
++    use_local_argmax_reduction: bool
++
++    def _validate_local_argmax_reduction(self) -> None:
++        if (
++            not self.use_local_argmax_reduction
++            and getattr(self.model, "prefers_local_argmax_reduction", False)
++            and not lmhead_tp_enable()
++            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
++            and self.draft_vllm_config.parallel_config.tensor_parallel_size > 1
++            and self.speculative_config.draft_sample_method != "probabilistic"
++            and not self.enable_adaptive_verification
++        ):
++            self.use_local_argmax_reduction = True
++        super()._validate_local_argmax_reduction()
